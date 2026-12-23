@@ -1,7 +1,10 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-version=$(cat VERSION)
+version=${VERSION:-0.0.0-dev}
+case "$version" in
+    *[!0-9A-Za-z.-]*|[!0-9]*) echo "Invalid package version" >&2; exit 1;;
+esac
 warpscout_version=0.19.0
 name=warpscout-keenetic
 cache=${DOWNLOAD_DIR:-"$PWD/.downloads"}

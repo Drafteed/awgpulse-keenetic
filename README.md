@@ -110,6 +110,8 @@ rm -f /opt/etc/opkg/warpscout-keenetic.conf
 
 Run `./build.sh` on Linux with curl, GNU tar, gzip and coreutils installed. The script writes the packages, OPKG index and checksums to `dist/`.
 
+Release builds use the Git tag without the leading `v` (for example, `v1.2.3` or `v1.2.3-rc.1`). Local and manual builds default to `0.0.0-dev`. To override it, run `VERSION=1.2.3 ./build.sh` or set the `version` input in GitHub Actions.
+
 ## License
 
 WARPSCOUT Keenetic is licensed under the [MIT License](LICENSE).

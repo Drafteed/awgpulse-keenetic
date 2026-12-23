@@ -3,11 +3,12 @@ from pathlib import Path
 import gzip
 import hashlib
 import io
+import os
 import tarfile
 
 root = Path(__file__).resolve().parents[1]
 dist = root / "dist"
-version = (root / "VERSION").read_text().strip()
+version = os.environ.get("VERSION") or "0.0.0-dev"
 name = "warpscout-keenetic"
 architectures = {"mipsel-3.4", "mips-3.4", "aarch64-3.10"}
 
