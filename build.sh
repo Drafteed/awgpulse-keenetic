@@ -28,7 +28,7 @@ for platform in mips-3.4:mips mipsel-3.4:mipsle aarch64-3.10:arm64; do
     tar -xOzf "$cache/$asset" warpscout > "$tmp/data/opt/bin/warpscout"
     chmod 755 "$tmp/data/opt/bin/warpscout"
     mkdir -p "$tmp/data/opt/share/warpscout-keenetic"
-    cp packaging/WARPSCOUT-LICENSE "$tmp/data/opt/share/warpscout-keenetic/"
+    cp LICENSE packaging/WARPSCOUT-LICENSE "$tmp/data/opt/share/warpscout-keenetic/"
     cp packaging/preinst packaging/postinst packaging/prerm "$tmp/control/"
     printf '%s\n' /opt/etc/warpscout/conf.d/warp.conf > "$tmp/control/conffiles"
     size=$(du -sb "$tmp/data" | cut -f1)
