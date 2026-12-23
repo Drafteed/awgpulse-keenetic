@@ -87,6 +87,22 @@ for value in "$CHECK_INTERVAL" "$FAIL_THRESHOLD" "$RECOVERY_DELAY" "$SCAN_INTERV
 done
 [ "$CHECK_INTERVAL" -gt 0 ] && [ "$FAIL_THRESHOLD" -gt 0 ] && [ "$CACHE_SIZE" -gt 0 ] || die "Intervals/checks/cache must be positive (SCAN_INTERVAL may be 0)"
 case "$SAVE_CONFIG" in yes|no) ;; *) die "SAVE_CONFIG must be yes or no";; esac
+# Match WARPSCOUT's default protocol and its short and long flag forms.
+proto=wg
+set -- $SCAN_ARGS
+while [ "$#" -gt 0 ]; do
+    arg=$1
+    case "$arg" in --*) arg=${arg#-};; esac
+    flag=${arg%%=*}
+    case "$flag" in
+        -p|-proto)
+            if [ "$flag" = "$arg" ]; then shift; [ "$#" -gt 0 ] || die "Missing scan protocol"; fi
+            proto=${1#*=};;
+        -gen-i1|-gen-junk|-i1|-i1-sni|-jc|-jmin|-jmax)
+            die "Remove junk and I1 options from SCAN_ARGS. The monitor manages them automatically";;
+    esac
+    shift
+done
 for cmd in warpscout jq flock; do
     command -v "$cmd" >/dev/null || die "Missing dependency: $cmd"
 done
@@ -154,6 +170,31 @@ endpoint() {
     '
 }
 
+# ASC is shared by every peer. Require WARP headers and no header key.
+asc() {
+    ndm "show running-config" | awk -v iface="$TUNNEL" -v peer="$PEER" '
+        $1 == "interface" { active = ($2 == iface) }
+        active && $1 == "wireguard" && $2 == "peer" { peers++; match_peer=($3 == peer) }
+        active && $1 == "wireguard" && $2 == "asc" {
+            sub(/^[[:space:]]*wireguard[[:space:]]+asc[[:space:]]+/, "")
+            value=$0; count++
+        }
+        END {
+            if (peers != 1 || !match_peer || count != 1) exit 1
+            layout=value
+            # Collapse quoted packets before counting the positional fields.
+            gsub(/ "(<(b 0x[0-9a-fA-F]+|r[cd]? [0-9]+|t)>)*"/, " I", layout)
+            if (layout !~ /^[0-9]+ [0-9]+ [0-9]+ 0 0 1 2 3 4( 0 0 I I I I I( I( [0-9]+)+ [01] [01])?)?$/) exit 1
+            fields=split(layout, parts, " ")
+            if (fields != 9 && fields != 16 && fields != 31) exit 1
+            print value
+        }'
+}
+
+set_asc() {
+    ndm "interface $TUNNEL wireguard asc $1" >/dev/null && [ "$(asc)" = "$1" ]
+}
+
 switch_endpoint() {
     ndm "interface $TUNNEL wireguard peer $PEER endpoint $1" >/dev/null &&
     [ "$(endpoint)" = "$1" ] || return 1
@@ -173,10 +214,8 @@ reported_endpoint() {
     '
 }
 
-refresh() {
-    flock -n 9 || exit 75
-    log "Scanning WARP endpoints via $WAN"
-    warpscout scan $SCAN_ARGS -a "$ACCOUNT" -I "$WAN" -P -json -no-report > "$RUN/scan.json" 2>/dev/null &
+scout() {
+    warpscout "$@" -a "$ACCOUNT" -I "$WAN" 2>/dev/null &
     child=$!
     trap 'kill -KILL "$child" 2>/dev/null' INT TERM
     (
@@ -189,37 +228,115 @@ refresh() {
     result=$?
     kill "$timer" 2>/dev/null
     trap - INT TERM
-    [ "$result" -eq 0 ] || exit 1
-    jq -er --argjson limit "$CACHE_SIZE" '[.working[] | select(.measured and (.torn | not) and .loss_pct == 0) | .endpoint] | .[:$limit][]' "$RUN/scan.json" > "$CACHE.new" || exit 1
-    [ -s "$CACHE.new" ] || exit 1
-    mv "$CACHE.new" "$CACHE" || exit 1
+    return "$result"
+}
+
+cache_scan() {
+    mv "$CACHE.new" "$CACHE" || return 1
     now > "$STAMP"
     log "Cached $(wc -l < "$CACHE") endpoints"
+}
+
+# v0.19 prints a command. Extract only its four values, never execute it.
+proposal() {
+    awk -F '"' '
+        NF == 3 && $3 == "" &&
+        $1 ~ /^\.\/warpscout scan -proto awg -jc [0-9]+ -jmin [0-9]+ -jmax [0-9]+ -i1 $/ &&
+        $2 ~ /^(<(b 0x[0-9a-fA-F]+|r[cd]? [0-9]+)>)+$/ {
+            split($1, a, " ")
+            if (a[6] >= 1 && a[6] <= 128 && a[8] <= a[10] && a[10] <= 1280)
+                result=a[6] " " a[8] " " a[10] " 0 0 1 2 3 4 0 0 \"" $2 "\""
+        }
+        END { if (NR != 1 || !result) exit 1; print result }
+    ' "$RUN/junk"
+}
+
+refresh() {
+    flock -n 9 || exit 75
+    profile=
+    if [ "$phase" = tune ]; then
+        log "Searching for WARP junk and I1 via $WAN"
+        scout find-junk -plain -n 1 -jt 2 -threshold 1 -gen-i1 random > "$RUN/junk" || exit 1
+        profile=$(proposal) || { log "Invalid find-junk output"; exit 1; }
+    elif [ "$proto" = awg ]; then
+        profile=$(asc)
+    fi
+    log "Scanning WARP endpoints via $WAN"
+    if [ -n "$profile" ]; then
+        set -- $profile
+        i1=$(printf '%s\n' "$profile" | cut -s -d '"' -f 2)
+        set -- -jc "$1" -jmin "$2" -jmax "$3" -i1 "${i1:-none}"
+    fi
+    scout scan $SCAN_ARGS "$@" -P -json -no-report > "$RUN/scan.json" || {
+        # v0.19 returns an error even for a completed scan with no matches.
+        jq -se 'length == 1 and .[0].working == []' "$RUN/scan.json" >/dev/null 2>&1 && exit 11
+        exit 1
+    }
+    jq -sr --argjson limit "$CACHE_SIZE" '
+        if length == 1 and (.[0].working | type) == "array" then .[0] else error("Invalid scan") end |
+        [.working[] | select(.measured and (.torn | not) and .loss_pct == 0) |
+         .endpoint | select(type == "string" and length > 0)] | .[:$limit][]
+    ' "$RUN/scan.json" > "$CACHE.new" || exit 1
+    [ -s "$CACHE.new" ] || exit 11
+    [ "$phase" != tune ] || exit 10
+    cache_scan
+}
+
+restore_pair() {
+    restored=yes
+    [ -z "$original_asc" ] || set_asc "$original_asc" || restored=no
+    switch_endpoint "$original" && [ "$restored" = yes ]
 }
 
 restore() {
     [ -n "$original" ] || return 0
     log "Restoring $original"
-    if ! switch_endpoint "$original"; then
+    if ! restore_pair; then
         log "Retrying restore of $original"
         sleep 1
-        switch_endpoint "$original" || log "Failed to restore $original"
+        restore_pair || { log "Failed to restore $original"; return 1; }
     fi
     original=
+    original_asc=
 }
 
 recover() {
     flock -n 8 || return 75
+    [ -z "$original" ] || restore || return 1
+    [ "$phase" != trial ] || next_scan=0
     enabled && wan_up || return 0
     if healthy; then
         log "Tunnel is reachable again; keeping current endpoint"
         return 0
     fi
 
+    if [ "$phase" = trial ]; then
+        [ "$(asc)" = "$baseline" ] || { log "ASC changed during search"; return 1; }
+        proposed=$(proposal) || return 1
+        # Keep I2-I5 and the optional KeeneticOS 5.2 extension verbatim.
+        case "$baseline" in
+            *\"*) proposed=$proposed${baseline#*\"*\"};;
+            *) proposed="$proposed"' "" "" "" ""';;
+        esac
+    fi
     original=$(endpoint)
     [ -n "$original" ] || { log "Cannot read configured endpoint"; return 1; }
+    if [ "$phase" = trial ]; then
+        if [ "$original" != "$baseline_endpoint" ]; then
+            original=
+            log "Endpoint changed during search"
+            return 1
+        fi
+        original_asc=$baseline
+        log "Trying new WARP junk and I1"
+        if ! set_asc "$proposed"; then
+            log "Failed to apply WARP ASC"
+            restore
+            return 1
+        fi
+    fi
     for candidate in $1; do
-        [ "$candidate" = "$original" ] && continue
+        [ "$candidate" = "$original" ] && [ -z "$original_asc" ] && continue
         enabled && wan_up || break
         log "Trying $candidate"
         if ! switch_endpoint "$candidate"; then
@@ -229,8 +346,14 @@ recover() {
         pause "$RECOVERY_DELAY"
         if healthy && pause 3 && enabled && healthy &&
             [ "$(reported_endpoint)" = "$candidate" ] &&
-            [ "$(endpoint)" = "$candidate" ]; then
+            [ "$(endpoint)" = "$candidate" ] &&
+            { [ -z "$original_asc" ] || [ "$(asc)" = "$proposed" ]; }; then
             original=
+            if [ -n "$original_asc" ]; then
+                original_asc=
+                cache_scan || log "Failed to update cache"
+                schedule_scan "$(now)"
+            fi
             if [ "$SAVE_CONFIG" = no ]; then
                 log "Recovered $candidate (not saved)"
             elif ndm "system configuration save" >/dev/null; then
@@ -242,8 +365,8 @@ recover() {
         fi
         log "Candidate $candidate did not recover tunnel"
     done
-    restore
-    return 1
+    restore || return 1
+    return 2
 }
 
 schedule_scan() {
@@ -258,10 +381,34 @@ retry_scan() {
     [ "$retry" -le 900 ] || retry=900
 }
 
+try_candidates() {
+    case "$phase" in
+        ready) [ -s "$CACHE" ] || return; candidates=$CACHE;;
+        trial) candidates=$CACHE.new;;
+        tune) next_scan=0; return;;
+        rescan) return;;
+    esac
+    recover "$(cat "$candidates")" 8>"$BASE/recovery.lock"
+    result=$?
+    case "$result" in
+        0) failures=0; retry=60; phase=ready; return;;
+        75) return;;
+        2) # All endpoints failed and the original settings were restored.
+            if [ "$phase" = ready ] && [ "$proto" = awg ]; then
+                phase=tune
+                next_scan=0
+                return
+            fi;;
+    esac
+    phase=rescan
+    retry_scan "Recovery failed"
+}
+
 retry=60
 sleeper=
 scan_pid=
 original=
+original_asc=
 next_scan=0
 if [ -s "$CACHE" ] && [ -s "$STAMP" ]; then
     last_scan=$(cat "$STAMP")
@@ -271,7 +418,8 @@ fi
 failures=0
 grace=yes
 last_uptime=
-cache_failed=no
+# ready uses the cache, tune searches, trial tests staged endpoints, rescan waits for a new cache.
+phase=ready
 trap '
     [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null
     if [ -n "$scan_pid" ]; then kill "$scan_pid" 2>/dev/null; wait "$scan_pid" 2>/dev/null; fi
@@ -285,14 +433,23 @@ while :; do
         last_scan=$(now)
         wait "$scan_pid"
         case $? in
-            0) schedule_scan "$last_scan"; cache_failed=no; [ "$failures" -gt 0 ] || retry=60;;
+            0) schedule_scan "$last_scan"; phase=ready; [ "$failures" -gt 0 ] || retry=60;;
+            10) phase=trial; next_scan=;;
+            11)
+                if [ "$proto" = awg ] && [ "$phase" != tune ] && { [ ! -s "$CACHE" ] || [ "$phase" = rescan ]; }; then
+                    phase=tune
+                elif [ "$phase" = tune ]; then
+                    phase=rescan
+                fi
+                retry_scan "No usable endpoints";;
             75) next_scan=$((last_scan + 1));;
-            *) retry_scan "Scan failed";;
+            *) [ "$phase" != tune ] || phase=rescan; retry_scan "Scan failed";;
         esac
         scan_pid=
     fi
 
     if ! enabled; then
+        if [ "$phase" = trial ]; then phase=ready; next_scan=0; fi
         failures=0
         grace=yes
         last_uptime=
@@ -314,22 +471,22 @@ while :; do
         if [ "$failures" -le "$FAIL_THRESHOLD" ]; then
             log "Health check failed on $DEVICE ($failures/$FAIL_THRESHOLD)"
         fi
-        if [ "$failures" -ge "$FAIL_THRESHOLD" ] && [ "$cache_failed" = no ] && [ -s "$CACHE" ]; then
-            recover "$(cat "$CACHE")" 8>"$BASE/recovery.lock"
-            case $? in
-                0) failures=0; retry=60;;
-                75) :;;
-                *) cache_failed=yes; retry_scan "Recovery failed";;
-            esac
-        fi
+        [ "$failures" -lt "$FAIL_THRESHOLD" ] || try_candidates
     else
         failures=0
     fi
     grace=no
 
+    if [ "$phase" = trial ] && [ "$failures" -lt "$FAIL_THRESHOLD" ]; then phase=ready; next_scan=0; fi
     if [ -z "$scan_pid" ] && [ -n "$next_scan" ] && [ "$(now)" -ge "$next_scan" ] && wan_up; then
-        refresh 9>"$BASE/scan.lock" &
-        scan_pid=$!
+        if [ "$phase" = tune ] && [ "$failures" -lt "$FAIL_THRESHOLD" ]; then phase=rescan; fi
+        if [ "$phase" = tune ] && { ! baseline=$(asc) || ! baseline_endpoint=$(endpoint) || [ -z "$baseline_endpoint" ]; }; then
+            phase=rescan
+            retry_scan "Cannot tune this WARP interface"
+        else
+            refresh 9>"$BASE/scan.lock" &
+            scan_pid=$!
+        fi
     fi
     pause "$CHECK_INTERVAL"
 done

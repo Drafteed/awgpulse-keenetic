@@ -106,6 +106,9 @@ EOF
     validate(valid_config.replace("WAN=eth3", "WAN=ppp9"), '{"account":"test"}', True)
     validate(valid_config.replace("WAN=eth3", "WAN="), '{"account":"test"}', False)
     validate(valid_config + '\nWAN_PING_TARGETS=""', '{"account":"test"}', False)
+    validate(valid_config + '\nSCAN_ARGS="-p wg"', '{"account":"test"}', True)
+    for args in ("-p", "-p awg -gen-i1 random", "-p awg -jc 4", "--proto=awg --jmin=5"):
+        validate(valid_config + f'\nSCAN_ARGS="{args}"', '{"account":"test"}', False)
     validate(valid_config.replace(peer, "wrong-key"), '{"account":"test"}', False)
     validate(valid_config.replace("Wireguard3", "Wireguard9"), '{"account":"test"}', False)
     assert not (path / "run").exists()

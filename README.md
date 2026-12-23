@@ -1,6 +1,6 @@
 # WARPSCOUT Keenetic
 
-WARPSCOUT Keenetic monitors existing Cloudflare WARP tunnels on KeeneticOS. If a tunnel stops responding while the WAN is online, the service tries alternative endpoints and saves the first one that restores connectivity. If none work, it restores the original endpoint.
+WARPSCOUT Keenetic monitors existing Cloudflare WARP tunnels on KeeneticOS. If a tunnel stops responding while the WAN is online, the service tries alternative endpoints. If none work, it also tries new AmneziaWG parameters on compatible tunnels. It saves the first working combination and restores the original settings if recovery fails.
 
 ## Installation
 
@@ -61,13 +61,23 @@ The default configuration is [`warp.conf`](files/opt/etc/warpscout/conf.d/warp.c
 | `SCAN_INTERVAL` | `43200` | Seconds between scans (12 hours). Use `0` to disable periodic scans only |
 | `CACHE_SIZE` | `10` | Maximum endpoints cached per tunnel |
 | `SAVE_CONFIG` | `yes` | Save the router's running configuration after recovery |
-| `SCAN_ARGS` | `-p awg -n 1 -jt 2` | Space-separated WARPSCOUT scan options |
+| `SCAN_ARGS` | `-p awg -n 1 -jt 2` | Space-separated WARPSCOUT scan options. Use `-p wg` for plain WireGuard |
 
-Set `SAVE_CONFIG=no` to skip automatic saves. The new endpoint still becomes permanent if you save the router's configuration later.
+Set `SAVE_CONFIG=no` to skip automatic saves. The new endpoint and any changed AmneziaWG parameters still become permanent if you save the router's configuration later.
 
 The monitor starts even if the configured WAN interface is still missing at boot. While no WAN target responds, it skips scans and recovery and resets the tunnel failure count. Choose targets that answer pings over your WAN.
 
 Scans time out after 5 minutes. After a failed scan or recovery, the monitor retries scanning after 1, 2, 4, 8 and then 15 minutes, on the next check. If restoring the original endpoint fails, it tries once more after 1 second.
+
+### Automatic AmneziaWG recovery
+
+With the default `-p awg`, the monitor automatically reads `Jc`, `Jmin`, `Jmax` and `I1` from compatible WARP tunnels on KeeneticOS 5.1 or later. Remove manual junk and I1 flags from `SCAN_ARGS` before upgrading. The monitor rejects configurations that specify them.
+
+The monitor tries the cached endpoints first. If none work or the scan returns no usable endpoints, it runs `find-junk` with a random I1 profile while the tunnel is down and WAN is online. A 1% search threshold lets it try the first promising set. A separate scan with those exact parameters checks for zero packet loss. Each command has a 5-minute timeout.
+
+Only then does the monitor try the new settings on the router, including the original endpoint if it passed the scan. It verifies connectivity twice and checks the endpoint and ASC settings before saving. `SAVE_CONFIG=no` keeps changes in the running configuration only. On failure or service stop during a trial, it restores the original endpoint and full ASC line.
+
+ASC applies to the whole interface. Tuning requires one peer, existing ASC settings, standard WARP headers (`1 2 3 4`), zero S values and no header protection key. The monitor preserves I2–I5 and the optional KeeneticOS 5.2 timing and padding settings. Unsupported layouts retain endpoint-only recovery.
 
 ### Multiple tunnels
 
