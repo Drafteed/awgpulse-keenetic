@@ -17,6 +17,13 @@ trap 'exit 1' INT TERM
 rm -f dist/"${name}"_*.ipk
 : > dist/Packages
 
+mkdir -p "$tmp/data/opt/share/$name" "$tmp/control"
+cp -a files/. "$tmp/data/"
+cp LICENSE packaging/WARPSCOUT-LICENSE "$tmp/data/opt/share/$name/"
+cp packaging/preinst packaging/postinst packaging/prerm "$tmp/control/"
+printf '%s\n' /opt/etc/warpscout/conf.d/warp.conf > "$tmp/control/conffiles"
+printf '2.0\n' > "$tmp/debian-binary"
+
 for platform in mips-3.4:mips mipsel-3.4:mipsle aarch64-3.10:arm64; do
     arch=${platform%:*}
     upstream=${platform#*:}
@@ -26,14 +33,8 @@ for platform in mips-3.4:mips mipsel-3.4:mipsle aarch64-3.10:arm64; do
         mv "$cache/$asset.tmp" "$cache/$asset"
     fi
     (cd "$cache" && grep -F "  $asset" "$root/packaging/warpscout.sha256" | sha256sum -c -)
-    mkdir -p "$tmp/data" "$tmp/control"
-    cp -a files/. "$tmp/data/"
     tar -xOzf "$cache/$asset" warpscout > "$tmp/data/opt/bin/warpscout"
     chmod 755 "$tmp/data/opt/bin/warpscout"
-    mkdir -p "$tmp/data/opt/share/warpscout-keenetic"
-    cp LICENSE packaging/WARPSCOUT-LICENSE "$tmp/data/opt/share/warpscout-keenetic/"
-    cp packaging/preinst packaging/postinst packaging/prerm "$tmp/control/"
-    printf '%s\n' /opt/etc/warpscout/conf.d/warp.conf > "$tmp/control/conffiles"
     size=$(du -sb "$tmp/data" | cut -f1)
     cat > "$tmp/control/control" <<CONTROL
 Package: $name
@@ -47,12 +48,10 @@ Description: WARP endpoint watchdog for KeeneticOS (includes WARPSCOUT $warpscou
 CONTROL
     tar -czf "$tmp/control.tar.gz" --owner=0 --group=0 --numeric-owner -C "$tmp/control" .
     tar -czf "$tmp/data.tar.gz" --owner=0 --group=0 --numeric-owner -C "$tmp/data" .
-    printf '2.0\n' > "$tmp/debian-binary"
     filename=${name}_${version}_${arch}.ipk
     tar -czf "dist/$filename" --owner=0 --group=0 --numeric-owner -C "$tmp" ./debian-binary ./data.tar.gz ./control.tar.gz
     cat "$tmp/control/control" >> dist/Packages
     printf 'Filename: %s\nSize: %s\nSHA256sum: %s\n\n' "$filename" "$(wc -c < "dist/$filename" | tr -d ' ')" "$(sha256sum "dist/$filename" | cut -d' ' -f1)" >> dist/Packages
-    rm -rf "$tmp/data" "$tmp/control"
 done
 gzip -n -c dist/Packages > dist/Packages.gz
 (cd dist && sha256sum ./*.ipk Packages.gz > SHA256SUMS)

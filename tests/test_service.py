@@ -63,6 +63,18 @@ while :; do sleep 0.1; done
         assert not (run / "broken.pid").exists()
         (conf / "broken.conf").unlink()
         assert service("stop") == "Stopped monitoring Wireguard0 (warp.conf)\n"
+        # A stuck monitor must prevent restart without losing its PID.
+        init.write_text(init.read_text().replace("remaining=15", "remaining=1"))
+        script.write_text("#!/bin/sh\ntrap '' TERM\necho ready\nwhile :; do sleep 0.1; done\n")
+        with subprocess.Popen([str(script), str(conf / "warp.conf")], stdout=subprocess.PIPE) as stuck:
+            try:
+                assert stuck.stdout.readline() == b"ready\n"
+                (run / "warp.pid").write_text(str(stuck.pid))
+                failed = subprocess.run(["sh", str(init), "restart"], capture_output=True, text=True, timeout=4)
+                assert failed.returncode == 1 and "Timed out" in failed.stderr
+                assert (run / "warp.pid").read_text() == str(stuck.pid)
+            finally:
+                stuck.kill()
         (conf / "warp.conf").write_text(f"TUNNEL='Wireguard7' # changed\ntouch {path}/executed\n")
         (run / "warp.pid").write_text("invalid\n")
         assert service("status") == "Not monitoring Wireguard7 (warp.conf)\n"

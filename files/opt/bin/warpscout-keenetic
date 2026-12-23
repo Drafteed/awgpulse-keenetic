@@ -50,10 +50,7 @@ case "$1" in
         mkdir -p "${ACCOUNT%/*}" || exit 1
         exec warpscout register -a "$ACCOUNT"
         ;;
-    --validate)
-        validate=yes
-        shift
-        ;;
+    --validate) validate=yes; shift;;
     ''|-h|--help)
         echo "Usage: warpscout-keenetic {register|config [file]|start|stop|restart|status|check|logs}"
         exit 0
@@ -67,6 +64,7 @@ CHECK_INTERVAL=30
 FAIL_THRESHOLD=3
 RECOVERY_DELAY=10
 PING_TARGETS="1.1.1.1 9.9.9.9"
+WAN_PING_TARGETS="9.9.9.9 1.1.1.1"
 SCAN_INTERVAL=43200
 CACHE_SIZE=10
 SAVE_CONFIG=yes
@@ -81,7 +79,8 @@ die() { echo "$NAME: $*" >&2; log "$*"; exit 1; }
 case "$TUNNEL" in Wireguard[0-9]*) ;; *) die "Invalid TUNNEL";; esac
 INDEX=${TUNNEL#Wireguard}
 case "$INDEX" in ''|*[!0-9]*) die "Invalid TUNNEL";; esac
-[ -n "$WAN" ] && [ -n "$PEER" ] && [ -n "$PING_TARGETS" ] || die "Configure WAN, TUNNEL, PEER and PING_TARGETS"
+[ -n "$WAN" ] && [ -n "$PEER" ] || die "Configure WAN and PEER"
+[ -n "$PING_TARGETS" ] && [ -n "$WAN_PING_TARGETS" ] || die "Configure PING_TARGETS and WAN_PING_TARGETS"
 case "$WAN" in *[!a-zA-Z0-9._-]*) die "Invalid WAN";; esac
 for value in "$CHECK_INTERVAL" "$FAIL_THRESHOLD" "$RECOVERY_DELAY" "$SCAN_INTERVAL" "$CACHE_SIZE"; do
     case "$value" in ''|*[!0-9]*|0[0-9]*) die "Invalid numeric setting: $value";; esac
@@ -95,7 +94,7 @@ done
 
 if [ "$validate" = yes ]; then
     jq -e 'type == "object" and length > 0' "$ACCOUNT" >/dev/null 2>&1 || die "Invalid WARP account"
-    ip link show dev "$WAN" >/dev/null 2>&1 || die "WAN interface $WAN not found"
+    ip link show dev "$WAN" >/dev/null 2>&1 || log "Waiting for WAN interface $WAN"
     status=$(ndm "show interface $TUNNEL") || die "Tunnel $TUNNEL not found"
     printf '%s\n' "$status" | grep -Fq "$PEER" || die "Peer not found in $TUNNEL"
     printf '%s\n' "$TUNNEL"
@@ -116,20 +115,35 @@ if [ "$(cat "$RUN/cache-key" 2>/dev/null)" != "$key" ]; then
 fi
 
 now() { cut -d. -f1 /proc/uptime; }
-ping_via() { ping -I "$1" -c 1 -W 2 "$2" >/dev/null 2>&1; }
-healthy() {
-    for target in $PING_TARGETS; do
-        ping_via "$DEVICE" "$target" && return 0
+reachable() {
+    for target in $2; do
+        ping -I "$1" -c 1 -W 2 "$target" >/dev/null 2>&1 && return 0
     done
     return 1
 }
-wan_up() { ping_via "$WAN" 9.9.9.9 || ping_via "$WAN" 1.1.1.1; }
+healthy() { reachable "$DEVICE" "$PING_TARGETS"; }
+wan_up() { reachable "$WAN" "$WAN_PING_TARGETS"; }
+
+# Waiting for a background sleep lets TERM interrupt long delays.
+pause() {
+    sleep "$1" &
+    sleeper=$!
+    wait "$sleeper"
+    sleeper=
+}
 
 enabled() {
     status=$(ndm "show interface $TUNNEL") || return 1
-    printf '%s\n' "$status" | grep -Eq '^[[:space:]]*state:[[:space:]]*up$' &&
-    printf '%s\n' "$status" | grep -Eq '^[[:space:]]*enabled:[[:space:]]*yes$' &&
-    printf '%s\n' "$status" | grep -Fq "$PEER"
+    uptime=$(printf '%s\n' "$status" | awk -v peer="$PEER" '
+        /^[[:space:]]*state:[[:space:]]*up$/ { up=1 }
+        /^[[:space:]]*enabled:[[:space:]]*yes$/ { enabled=1 }
+        index($0, peer) { found=1 }
+        $1 == "uptime:" && !seen { seconds=$2; seen=1 }
+        END {
+            if (!up || !enabled || !found) exit 1
+            if (seconds ~ /^[0-9]+$/) print seconds
+        }
+    ')
 }
 
 endpoint() {
@@ -161,13 +175,21 @@ reported_endpoint() {
 
 refresh() {
     flock -n 9 || exit 75
-    child=
-    trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 1' INT TERM
     log "Scanning WARP endpoints via $WAN"
     warpscout scan $SCAN_ARGS -a "$ACCOUNT" -I "$WAN" -P -json -no-report > "$RUN/scan.json" 2>/dev/null &
     child=$!
-    wait "$child" || exit 1
-    child=
+    trap 'kill -KILL "$child" 2>/dev/null' INT TERM
+    (
+        trap '[ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null; exit' TERM
+        pause 300
+        kill -KILL "$child" 2>/dev/null && log "Scan timed out"
+    ) 7>&- 9>&- &
+    timer=$!
+    wait "$child" 2>/dev/null
+    result=$?
+    kill "$timer" 2>/dev/null
+    trap - INT TERM
+    [ "$result" -eq 0 ] || exit 1
     jq -er --argjson limit "$CACHE_SIZE" '[.working[] | select(.measured and (.torn | not) and .loss_pct == 0) | .endpoint] | .[:$limit][]' "$RUN/scan.json" > "$CACHE.new" || exit 1
     [ -s "$CACHE.new" ] || exit 1
     mv "$CACHE.new" "$CACHE" || exit 1
@@ -178,11 +200,16 @@ refresh() {
 restore() {
     [ -n "$original" ] || return 0
     log "Restoring $original"
-    switch_endpoint "$original" || log "Failed to restore $original"
+    if ! switch_endpoint "$original"; then
+        log "Retrying restore of $original"
+        sleep 1
+        switch_endpoint "$original" || log "Failed to restore $original"
+    fi
     original=
 }
 
 recover() {
+    flock -n 8 || return 75
     enabled && wan_up || return 0
     if healthy; then
         log "Tunnel is reachable again; keeping current endpoint"
@@ -199,8 +226,8 @@ recover() {
             log "Failed to switch to $candidate"
             continue
         fi
-        sleep "$RECOVERY_DELAY"
-        if healthy && sleep 3 && enabled && healthy &&
+        pause "$RECOVERY_DELAY"
+        if healthy && pause 3 && enabled && healthy &&
             [ "$(reported_endpoint)" = "$candidate" ] &&
             [ "$(endpoint)" = "$candidate" ]; then
             original=
@@ -219,35 +246,38 @@ recover() {
     return 1
 }
 
-recover_locked() {
-    flock -n 8 || return 75
-    recover "$1"
-}
-
 schedule_scan() {
     next_scan=
     [ "$SCAN_INTERVAL" -eq 0 ] || next_scan=$(($1 + SCAN_INTERVAL))
 }
 
+retry_scan() {
+    log "$1; retry in $retry seconds"
+    next_scan=$(($(now) + retry))
+    retry=$((retry * 2))
+    [ "$retry" -le 900 ] || retry=900
+}
+
+retry=60
+sleeper=
 scan_pid=
 original=
 next_scan=0
-last_scan=0
 if [ -s "$CACHE" ] && [ -s "$STAMP" ]; then
     last_scan=$(cat "$STAMP")
     case "$last_scan" in ''|*[!0-9]*) last_scan=0;; esac
-    if [ "$last_scan" -gt 0 ] && [ "$last_scan" -le "$(now)" ]; then
-        schedule_scan "$last_scan"
-    else
-        last_scan=0
-    fi
+    [ "$last_scan" -gt 0 ] && [ "$last_scan" -le "$(now)" ] && schedule_scan "$last_scan"
 fi
 failures=0
 grace=yes
-was_healthy=no
 last_uptime=
 cache_failed=no
-trap 'if [ -n "$scan_pid" ]; then kill "$scan_pid" 2>/dev/null; wait "$scan_pid" 2>/dev/null; fi; restore; exit 0' INT TERM
+trap '
+    [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null
+    if [ -n "$scan_pid" ]; then kill "$scan_pid" 2>/dev/null; wait "$scan_pid" 2>/dev/null; fi
+    restore
+    exit 0
+' INT TERM
 
 log "Monitoring $TUNNEL ($DEVICE), check interval ${CHECK_INTERVAL}s"
 while :; do
@@ -255,9 +285,9 @@ while :; do
         last_scan=$(now)
         wait "$scan_pid"
         case $? in
-            0) schedule_scan "$last_scan"; cache_failed=no;;
+            0) schedule_scan "$last_scan"; cache_failed=no; [ "$failures" -gt 0 ] || retry=60;;
             75) next_scan=$((last_scan + 1));;
-            *) next_scan=$((last_scan + 60)); log "Scan failed; retry in 60 seconds";;
+            *) retry_scan "Scan failed";;
         esac
         scan_pid=
     fi
@@ -265,42 +295,34 @@ while :; do
     if ! enabled; then
         failures=0
         grace=yes
-        was_healthy=no
         last_uptime=
-        sleep "$CHECK_INTERVAL"
+        pause "$CHECK_INTERVAL"
         continue
     fi
 
-    uptime=$(printf '%s\n' "$status" | awk '$1 == "uptime:" { print $2; exit }')
-    case "$uptime" in ''|*[!0-9]*) uptime=;; esac
-    if [ "$was_healthy" = yes ] && [ -n "$last_uptime" ] && [ -n "$uptime" ] && [ "$uptime" -lt "$last_uptime" ]; then
-        failures=0
+    if [ -n "$last_uptime" ] && [ -n "$uptime" ] && [ "$uptime" -lt "$last_uptime" ]; then
         grace=yes
     fi
-    last_uptime=$uptime
-
+    last_uptime=
     if healthy; then
         failures=0
-        was_healthy=yes
+        last_uptime=$uptime
     elif [ "$grace" = yes ]; then
-        was_healthy=no
         log "Initial health check failed on $DEVICE; allowing one check interval"
     elif wan_up; then
-        was_healthy=no
         failures=$((failures + 1))
         if [ "$failures" -le "$FAIL_THRESHOLD" ]; then
             log "Health check failed on $DEVICE ($failures/$FAIL_THRESHOLD)"
         fi
         if [ "$failures" -ge "$FAIL_THRESHOLD" ] && [ "$cache_failed" = no ] && [ -s "$CACHE" ]; then
-            recover_locked "$(cat "$CACHE")" 8>"$BASE/recovery.lock"
+            recover "$(cat "$CACHE")" 8>"$BASE/recovery.lock"
             case $? in
-                0) failures=0;;
+                0) failures=0; retry=60;;
                 75) :;;
-                *) cache_failed=yes; next_scan=$(($(now) + 60));;
+                *) cache_failed=yes; retry_scan "Recovery failed";;
             esac
         fi
     else
-        was_healthy=no
         failures=0
     fi
     grace=no
@@ -309,5 +331,5 @@ while :; do
         refresh 9>"$BASE/scan.lock" &
         scan_pid=$!
     fi
-    sleep "$CHECK_INTERVAL"
+    pause "$CHECK_INTERVAL"
 done

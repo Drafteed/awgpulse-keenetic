@@ -56,13 +56,18 @@ The default configuration is [`warp.conf`](files/opt/etc/warpscout/conf.d/warp.c
 | `CHECK_INTERVAL` | `30` | Seconds between health checks |
 | `FAIL_THRESHOLD` | `3` | Consecutive failed checks before recovery |
 | `RECOVERY_DELAY` | `10` | Seconds to wait after restarting the tunnel |
-| `PING_TARGETS` | `1.1.1.1 9.9.9.9` | A reply from any target counts as a successful check |
+| `PING_TARGETS` | `1.1.1.1 9.9.9.9` | Tunnel ping targets. One reply is enough |
+| `WAN_PING_TARGETS` | `9.9.9.9 1.1.1.1` | WAN ping targets. One reply is enough |
 | `SCAN_INTERVAL` | `43200` | Seconds between scans (12 hours). Use `0` to disable periodic scans only |
 | `CACHE_SIZE` | `10` | Maximum endpoints cached per tunnel |
 | `SAVE_CONFIG` | `yes` | Save the router's running configuration after recovery |
 | `SCAN_ARGS` | `-p awg -n 1 -jt 2` | Space-separated WARPSCOUT scan options |
 
 Set `SAVE_CONFIG=no` to skip automatic saves. The new endpoint still becomes permanent if you save the router's configuration later.
+
+The monitor starts even if the configured WAN interface is still missing at boot. While no WAN target responds, it skips scans and recovery and resets the tunnel failure count. Choose targets that answer pings over your WAN.
+
+Scans time out after 5 minutes. After a failed scan or recovery, the monitor retries scanning after 1, 2, 4, 8 and then 15 minutes, on the next check. If restoring the original endpoint fails, it tries once more after 1 second.
 
 ### Multiple tunnels
 
@@ -88,6 +93,8 @@ To stop monitoring a tunnel, rename its file to end in `.disabled` and restart t
 | Stop | `warpscout-keenetic stop` |
 
 `warpscout-keenetic logs` shows entries from all monitors still available in the Keenetic system log. To see the latest 50 entries, run `warpscout-keenetic logs | tail -n 50`.
+
+`stop` waits up to 15 seconds for all monitors to exit. If one is still running, the command returns an error and `restart` skips startup.
 
 ### Update
 
