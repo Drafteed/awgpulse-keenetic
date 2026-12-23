@@ -7,9 +7,19 @@ ACCOUNT=/opt/etc/warpscout/account.json
 CONF_DIR=/opt/etc/warpscout/conf.d
 validate=no
 
+ndm() { LD_LIBRARY_PATH= /bin/ndmc -c "$1"; }
+
 case "$1" in
     start|stop|restart|check|status)
         exec /opt/etc/init.d/S99warpscout-keenetic "$1"
+        ;;
+    logs)
+        entries=$(ndm "show log once") || { echo "Cannot read system log" >&2; exit 1; }
+        # Keenetic prints the source after the timestamp, e.g. I [Jul  2 12:08:39] tag[pid]:
+        printf '%s\n' "$entries" | awk '
+            $4 ~ /^[0-9]+:[0-9]+:[0-9]+\]?$/ && $5 ~ /^warpscout-keenetic(\[[0-9]+\])?:$/
+        '
+        exit $?
         ;;
     config)
         file=${2:-warp.conf}
@@ -33,7 +43,7 @@ case "$1" in
         shift
         ;;
     ''|-h|--help)
-        echo "Usage: warpscout-keenetic {register|config [file]|start|stop|restart|check}"
+        echo "Usage: warpscout-keenetic {register|config [file]|start|stop|restart|status|check|logs}"
         exit 0
         ;;
 esac
@@ -53,7 +63,6 @@ SCAN_ARGS="-p awg -n 1 -jt 2"
 NAME=${CONF##*/}
 NAME=${NAME%.conf}
 log() { logger -t warpscout-keenetic "[$NAME/${TUNNEL:-?}] $*"; }
-ndm() { LD_LIBRARY_PATH= /bin/ndmc -c "$1"; }
 die() { echo "$NAME: $*" >&2; log "$*"; exit 1; }
 
 [ -r "$CONF" ] && . "$CONF" || die "Cannot load configuration"
@@ -77,6 +86,7 @@ if [ "$validate" = yes ]; then
     ip link show dev "$WAN" >/dev/null 2>&1 || die "WAN interface $WAN not found"
     status=$(ndm "show interface $TUNNEL") || die "Tunnel $TUNNEL not found"
     printf '%s\n' "$status" | grep -Fq "$PEER" || die "Peer not found in $TUNNEL"
+    printf '%s\n' "$TUNNEL"
     exit 0
 fi
 DEVICE=nwg$INDEX

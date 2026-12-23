@@ -41,7 +41,7 @@ You need Entware and a configured WireGuard or AmneziaWG tunnel for WARP. Suppor
 
    ```sh
    warpscout-keenetic start
-   warpscout-keenetic check
+   warpscout-keenetic status
    ```
 
 ## Configuration
@@ -82,10 +82,12 @@ To stop monitoring a tunnel, rename its file to end in `.disabled` and restart t
 | Task | Command |
 | --- | --- |
 | Start | `warpscout-keenetic start` |
-| Check each monitor | `warpscout-keenetic check` |
-| View logs | `ndmc -c "show log" \| grep warpscout-keenetic` |
+| Check each monitor | `warpscout-keenetic status` or `warpscout-keenetic check` |
+| View logs | `warpscout-keenetic logs` |
 | Restart | `warpscout-keenetic restart` |
 | Stop | `warpscout-keenetic stop` |
+
+`warpscout-keenetic logs` shows entries from all monitors still available in the Keenetic system log. To see the latest 50 entries, run `warpscout-keenetic logs | tail -n 50`.
 
 ### Update
 

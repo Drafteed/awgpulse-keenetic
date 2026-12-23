@@ -47,6 +47,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert subprocess.run([str(wrapper), "config", "../outside"], env=env).returncode != 0
     print("CLI shortcuts and config editor PASS", flush=True)
 
+    assert "logs" in subprocess.check_output([str(wrapper), "--help"], text=True, env=env)
+    first = "I [Jul  2 12:08:39] warpscout-keenetic: [warp/Wireguard0] Monitoring Wireguard0"
+    second = "W [Jul 12 12:08:40] warpscout-keenetic[123]: [backup/Wireguard3] Scan failed"
+    mock("ndmc", f'''[ "$1" = -c ] && [ "$2" = "show log once" ] || exit 1
+cat <<'EOF'
+Time                Message
+{first}
+I [Jul 12 12:08:39] ndm: starting warpscout-keenetic: [warp/Wireguard0] Monitoring
+I [Jul 12 12:08:39] warpscout-keenetic-helper: ignored
+I [Jul 12 12:08:39] warpscout-keenetic[abc]: ignored
+{second}
+EOF
+''')
+    logs = [str(wrapper), "logs"]
+    assert subprocess.check_output(logs, text=True, env=env).splitlines() == [first, second]
+    mock("ndmc", 'echo "I [Jul 12 12:08:39] ndm: warpscout-keenetic stopped"')
+    assert subprocess.check_output(logs, text=True, env=env) == ""
+    mock("ndmc", "exit 1")
+    result = subprocess.run(logs, text=True, env=env, capture_output=True)
+    assert result.returncode != 0 and result.stderr and not result.stdout
+    print("System log filtering PASS", flush=True)
+
     mock("ip", 'case "$*" in "link show dev eth3"|"link show dev eth2.4"|"link show dev ppp0") exit 0;; *) exit 1;; esac')
     mock("warpscout", "exit 0")
     mock("ndmc", f'case "$2" in "show interface Wireguard3") echo "id: Wireguard3"; echo "public-key: {peer}";; *) exit 1;; esac')
@@ -61,6 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
             account.write_text(account_text)
         result = subprocess.run([str(wrapper), "--validate", str(config)], env=env, capture_output=True)
         assert (result.returncode == 0) == expected, result.stderr.decode()
+        assert result.stdout == (b"Wireguard3\n" if expected else b"")
 
     validate(valid_config, '{"account":"test"}', True)
     validate(valid_config, None, False)
