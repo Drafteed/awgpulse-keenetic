@@ -50,18 +50,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "logs" in subprocess.check_output([str(wrapper), "--help"], text=True, env=env)
     first = "I [Jul  2 12:08:39] warpscout-keenetic: [warp/Wireguard0] Monitoring Wireguard0"
     second = "W [Jul 12 12:08:40] warpscout-keenetic[123]: [backup/Wireguard3] Scan failed"
+    trying = "N [Dec 23 22:58:33] warpscout-keenetic: [warp/Wireguard3] Trying"
+    candidate = "N [Dec 23 22:58:49] warpscout-keenetic: [warp/Wireguard3] Candidate"
     mock("ndmc", f'''[ "$1" = -c ] && [ "$2" = "show log once" ] || exit 1
 cat <<'EOF'
 Time                Message
 {first}
+                    (nwg0), check interval 30s
 I [Jul 12 12:08:39] ndm: starting warpscout-keenetic: [warp/Wireguard0] Monitoring
+                    warpscout-keenetic: ignored continuation
 I [Jul 12 12:08:39] warpscout-keenetic-helper: ignored
 I [Jul 12 12:08:39] warpscout-keenetic[abc]: ignored
 {second}
+{trying}
+                    192.0.2.10:2408
+{candidate}
+                    192.0.2.10:2408 did not
+                    recover tunnel
 EOF
 ''')
     logs = [str(wrapper), "logs"]
-    assert subprocess.check_output(logs, text=True, env=env).splitlines() == [first, second]
+    lines = subprocess.check_output(logs, text=True, env=env).splitlines()
+    assert lines == [
+        first + " (nwg0), check interval 30s",
+        second,
+        trying + " 192.0.2.10:2408",
+        candidate + " 192.0.2.10:2408 did not recover tunnel",
+    ], lines
     mock("ndmc", 'echo "I [Jul 12 12:08:39] ndm: warpscout-keenetic stopped"')
     assert subprocess.check_output(logs, text=True, env=env) == ""
     mock("ndmc", "exit 1")

@@ -15,9 +15,21 @@ case "$1" in
         ;;
     logs)
         entries=$(ndm "show log once") || { echo "Cannot read system log" >&2; exit 1; }
-        # Keenetic prints the source after the timestamp, e.g. I [Jul  2 12:08:39] tag[pid]:
+        # ndmc wraps long messages onto indented lines without a timestamp or tag.
         printf '%s\n' "$entries" | awk '
-            $4 ~ /^[0-9]+:[0-9]+:[0-9]+\]?$/ && $5 ~ /^warpscout-keenetic(\[[0-9]+\])?:$/
+            {
+                sub(/[[:space:]]+$/, "")
+                header = ($4 ~ /^[0-9]+:[0-9]+:[0-9]+\]?$/)
+                if (!header && /^[[:space:]]/) {
+                    sub(/^[[:space:]]+/, "")
+                    if (entry != "") entry = entry " " $0
+                    next
+                }
+                if (entry != "") print entry
+                entry = ""
+                if (header && $5 ~ /^warpscout-keenetic(\[[0-9]+\])?:$/) entry = $0
+            }
+            END { if (entry != "") print entry }
         '
         exit $?
         ;;
