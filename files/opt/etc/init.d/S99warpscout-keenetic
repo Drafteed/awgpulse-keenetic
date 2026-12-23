@@ -1,0 +1,72 @@
+#!/bin/sh
+
+SCRIPT=/opt/bin/warpscout-keenetic
+CONF_DIR=/opt/etc/warpscout/conf.d
+RUN=/tmp/warpscout-keenetic
+
+running() {
+    [ -s "$1" ] || return 1
+    pid=$(cat "$1")
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    instance=${1##*/}
+    instance=${instance%.pid}
+    kill -0 "$pid" 2>/dev/null || return 1
+    args=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+    printf '%s\n' "$args" | grep -Fxq "$SCRIPT" &&
+    printf '%s\n' "$args" | grep -Fxq "$CONF_DIR/$instance.conf"
+}
+
+start() {
+    mkdir -p "$RUN" || return 1
+    result=0
+    for conf in "$CONF_DIR"/*.conf; do
+        [ -f "$conf" ] || continue
+        name=${conf##*/}
+        pidfile=$RUN/${name%.conf}.pid
+        running "$pidfile" && continue
+        if ! "$SCRIPT" --validate "$conf"; then
+            result=1
+            continue
+        fi
+        "$SCRIPT" "$conf" </dev/null >/dev/null 2>&1 &
+        echo "$!" > "$pidfile"
+        sleep 1
+        if running "$pidfile"; then
+            echo "Started ${name%.conf}"
+        else
+            rm -f "$pidfile"
+            echo "Failed to start ${name%.conf}; check system log"
+            result=1
+        fi
+    done
+    return "$result"
+}
+
+stop() {
+    for pidfile in "$RUN"/*.pid; do
+        [ -f "$pidfile" ] || continue
+        if running "$pidfile"; then kill "$pid" || return 1; fi
+    done
+    for pidfile in "$RUN"/*.pid; do
+        [ -f "$pidfile" ] || continue
+        while running "$pidfile"; do sleep 1; done
+        rm -f "$pidfile"
+    done
+}
+
+status() {
+    for conf in "$CONF_DIR"/*.conf; do
+        [ -f "$conf" ] || continue
+        name=${conf##*/}
+        printf '%s: ' "${name%.conf}"
+        if running "$RUN/${name%.conf}.pid"; then echo Running; else echo Stopped; fi
+    done
+}
+
+case "$1" in
+    start) start;;
+    stop) stop;;
+    restart) stop && start;;
+    check|status) status;;
+    *) echo "Usage: $0 {start|stop|restart|check}"; exit 1;;
+esac

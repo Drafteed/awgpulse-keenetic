@@ -1,0 +1,33 @@
+#!/bin/sh
+[ "${IPKG_NO_SCRIPT:-}" = 1 ] && exit 0
+case "${IPKG_INSTROOT:-}" in ""|/) ;; *) exit 0;; esac
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+conf=/opt/etc/warpscout/conf.d/warp.conf
+
+# Only fill an unset WAN; never overwrite a configured interface.
+if grep -Fxq "WAN=''" "$conf" 2>/dev/null; then
+    wan=$(ip -4 route show default 2>/dev/null | awk '
+        { for (i=1; i<NF; i++) if ($i=="dev") seen[$(i+1)]=1 }
+        END { for (dev in seen) { n++; wan=dev } if (n==1) print wan; else if (n>1) print "ambiguous" }
+    ')
+    if [ -z "$wan" ]; then
+        wan=$(LD_LIBRARY_PATH= /bin/ndmc -c "show interface ISP system-name" 2>/dev/null | awk '$1=="system-name:" {print $2; exit}')
+    fi
+    case "$wan" in
+        eth[0-9]*|ppp[0-9]*|wwan[0-9]*|wlan[0-9]*|usb[0-9]*)
+            case "$wan" in
+                *[!a-zA-Z0-9._-]*) ;;
+                *)
+                    if ip link show dev "$wan" >/dev/null 2>&1; then
+                        sed -i "s/^WAN=''$/WAN=$wan/" "$conf"
+                        echo "Detected WAN: $wan (verify it in the configuration)"
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
+echo "Configure with warpscout-keenetic config, then run warpscout-keenetic start."
+exit 0

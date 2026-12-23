@@ -1,0 +1,5 @@
+#!/bin/sh
+[ "${IPKG_NO_SCRIPT:-}" = 1 ] && exit 0
+service=/opt/etc/init.d/S99warpscout-keenetic
+if [ -x "$service" ]; then "$service" stop || exit 1; fi
+exit 0

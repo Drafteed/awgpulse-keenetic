@@ -1,0 +1,291 @@
+#!/bin/sh
+
+set -f
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+ACCOUNT=/opt/etc/warpscout/account.json
+[ -r /opt/etc/ssl/certs/ca-certificates.crt ] && export SSL_CERT_FILE=${SSL_CERT_FILE:-/opt/etc/ssl/certs/ca-certificates.crt}
+CONF_DIR=/opt/etc/warpscout/conf.d
+validate=no
+
+case "$1" in
+    start|stop|restart|check|status)
+        exec /opt/etc/init.d/S99warpscout-keenetic "$1"
+        ;;
+    config)
+        file=${2:-warp.conf}
+        file=${file#"$CONF_DIR/"}
+        case "$file" in ''|.|..|*/*|*[!a-zA-Z0-9._-]*) echo "Invalid config filename" >&2; exit 1;; esac
+        case "$file" in *.conf) ;; *) file=$file.conf;; esac
+        umask 077
+        exec vi "$CONF_DIR/$file"
+        ;;
+    register)
+        if [ -s "$ACCOUNT" ]; then
+            echo "WARP account already exists: $ACCOUNT"
+            exit 0
+        fi
+        umask 077
+        mkdir -p "${ACCOUNT%/*}" || exit 1
+        exec warpscout register -a "$ACCOUNT"
+        ;;
+    --validate)
+        validate=yes
+        shift
+        ;;
+    ''|-h|--help)
+        echo "Usage: warpscout-keenetic {register|config [file]|start|stop|restart|check}"
+        exit 0
+        ;;
+esac
+
+CONF=$1
+BASE=/tmp/warpscout-keenetic
+
+CHECK_INTERVAL=30
+FAIL_THRESHOLD=3
+RECOVERY_DELAY=10
+PING_TARGETS="1.1.1.1 9.9.9.9"
+SCAN_INTERVAL=43200
+CACHE_SIZE=10
+SAVE_CONFIG=yes
+SCAN_ARGS="-p awg -n 1 -jt 2"
+
+NAME=${CONF##*/}
+NAME=${NAME%.conf}
+log() { logger -t warpscout-keenetic "[$NAME/${TUNNEL:-?}] $*"; }
+ndm() { LD_LIBRARY_PATH= /bin/ndmc -c "$1"; }
+die() { echo "$NAME: $*" >&2; log "$*"; exit 1; }
+
+[ -r "$CONF" ] && . "$CONF" || die "Cannot load configuration"
+case "$TUNNEL" in Wireguard[0-9]*) ;; *) die "Invalid TUNNEL";; esac
+INDEX=${TUNNEL#Wireguard}
+case "$INDEX" in ''|*[!0-9]*) die "Invalid TUNNEL";; esac
+[ -n "$WAN" ] && [ -n "$PEER" ] && [ -n "$PING_TARGETS" ] || die "Configure WAN, TUNNEL, PEER and PING_TARGETS"
+case "$WAN" in *[!a-zA-Z0-9._-]*) die "Invalid WAN";; esac
+for value in "$CHECK_INTERVAL" "$FAIL_THRESHOLD" "$RECOVERY_DELAY" "$SCAN_INTERVAL" "$CACHE_SIZE"; do
+    case "$value" in ''|*[!0-9]*|0[0-9]*) die "Invalid numeric setting: $value";; esac
+done
+[ "$CHECK_INTERVAL" -gt 0 ] && [ "$FAIL_THRESHOLD" -gt 0 ] && [ "$CACHE_SIZE" -gt 0 ] || die "Intervals/checks/cache must be positive (SCAN_INTERVAL may be 0)"
+case "$SAVE_CONFIG" in yes|no) ;; *) die "SAVE_CONFIG must be yes or no";; esac
+for cmd in warpscout jq flock; do
+    command -v "$cmd" >/dev/null || die "Missing dependency: $cmd"
+done
+[ -s "$ACCOUNT" ] || die "Missing WARP account; run warpscout-keenetic register"
+
+if [ "$validate" = yes ]; then
+    jq -e 'type == "object" and length > 0' "$ACCOUNT" >/dev/null 2>&1 || die "Invalid WARP account"
+    ip link show dev "$WAN" >/dev/null 2>&1 || die "WAN interface $WAN not found"
+    status=$(ndm "show interface $TUNNEL") || die "Tunnel $TUNNEL not found"
+    printf '%s\n' "$status" | grep -Fq "$PEER" || die "Peer not found in $TUNNEL"
+    exit 0
+fi
+DEVICE=nwg$INDEX
+RUN=$BASE/$TUNNEL
+CACHE=$RUN/endpoints
+STAMP=$RUN/last-scan
+mkdir -p "$RUN" || exit 1
+exec 7>"$RUN/monitor.lock"
+flock -n 7 || die "Tunnel already monitored"
+
+key="$WAN $PEER $SCAN_ARGS $CACHE_SIZE"
+if [ "$(cat "$RUN/cache-key" 2>/dev/null)" != "$key" ]; then
+    rm -f "$CACHE" "$STAMP"
+    printf '%s\n' "$key" > "$RUN/cache-key"
+fi
+
+now() { cut -d. -f1 /proc/uptime; }
+ping_via() { ping -I "$1" -c 1 -W 2 "$2" >/dev/null 2>&1; }
+healthy() {
+    for target in $PING_TARGETS; do
+        ping_via "$DEVICE" "$target" && return 0
+    done
+    return 1
+}
+wan_up() { ping_via "$WAN" 9.9.9.9 || ping_via "$WAN" 1.1.1.1; }
+
+enabled() {
+    status=$(ndm "show interface $TUNNEL") || return 1
+    printf '%s\n' "$status" | grep -Eq '^[[:space:]]*state:[[:space:]]*up$' &&
+    printf '%s\n' "$status" | grep -Eq '^[[:space:]]*enabled:[[:space:]]*yes$' &&
+    printf '%s\n' "$status" | grep -Fq "$PEER"
+}
+
+endpoint() {
+    ndm "show running-config" | awk -v iface="$TUNNEL" -v peer="$PEER" '
+        $1 == "interface" { active = ($2 == iface); selected = 0 }
+        active && $1 == "wireguard" && $2 == "peer" { selected = ($3 == peer) }
+        active && selected && $1 == "endpoint" { print $2; exit }
+    '
+}
+
+switch_endpoint() {
+    ndm "interface $TUNNEL wireguard peer $PEER endpoint $1" >/dev/null &&
+    [ "$(endpoint)" = "$1" ] || return 1
+
+    ndm "interface $TUNNEL down" >/dev/null
+    down_status=$?
+    ndm "interface $TUNNEL up" >/dev/null && [ "$down_status" -eq 0 ]
+}
+
+reported_endpoint() {
+    ndm "show interface $TUNNEL" | awk '
+        $1 == "remote-endpoint-address:" { ip = $2 }
+        $1 == "remote-port:" { port = $2 }
+        END {
+            if (ip != "" && port != "") print (ip ~ /:/ ? "[" ip "]" : ip) ":" port
+        }
+    '
+}
+
+refresh() {
+    flock -n 9 || exit 75
+    child=
+    trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 1' INT TERM
+    log "Scanning WARP endpoints via $WAN"
+    warpscout scan $SCAN_ARGS -a "$ACCOUNT" -I "$WAN" -P -json -no-report > "$RUN/scan.json" 2>/dev/null &
+    child=$!
+    wait "$child" || exit 1
+    child=
+    jq -er --argjson limit "$CACHE_SIZE" '[.working[] | select(.measured and (.torn | not) and .loss_pct == 0) | .endpoint] | .[:$limit][]' "$RUN/scan.json" > "$CACHE.new" || exit 1
+    [ -s "$CACHE.new" ] || exit 1
+    mv "$CACHE.new" "$CACHE" || exit 1
+    now > "$STAMP"
+    log "Cached $(wc -l < "$CACHE") endpoints"
+}
+
+restore() {
+    [ -n "$original" ] || return 0
+    log "Restoring $original"
+    switch_endpoint "$original" || log "Failed to restore $original"
+    original=
+}
+
+recover() {
+    enabled && wan_up || return 0
+    if healthy; then
+        log "Tunnel is reachable again; keeping current endpoint"
+        return 0
+    fi
+
+    original=$(endpoint)
+    [ -n "$original" ] || { log "Cannot read configured endpoint"; return 1; }
+    for candidate in $1; do
+        [ "$candidate" = "$original" ] && continue
+        enabled && wan_up || break
+        log "Trying $candidate"
+        if ! switch_endpoint "$candidate"; then
+            log "Failed to switch to $candidate"
+            continue
+        fi
+        sleep "$RECOVERY_DELAY"
+        if healthy && sleep 3 && enabled && healthy &&
+            [ "$(reported_endpoint)" = "$candidate" ] &&
+            [ "$(endpoint)" = "$candidate" ]; then
+            original=
+            if [ "$SAVE_CONFIG" = no ]; then
+                log "Recovered $candidate (not saved)"
+            elif ndm "system configuration save" >/dev/null; then
+                log "Recovered and saved $candidate"
+            else
+                log "Recovered $candidate, but configuration save failed"
+            fi
+            return 0
+        fi
+        log "Candidate $candidate did not recover tunnel"
+    done
+    restore
+    return 1
+}
+
+recover_locked() {
+    flock -n 8 || return 75
+    recover "$1"
+}
+
+schedule_scan() {
+    next_scan=
+    [ "$SCAN_INTERVAL" -eq 0 ] || next_scan=$(($1 + SCAN_INTERVAL))
+}
+
+scan_pid=
+original=
+next_scan=0
+last_scan=0
+if [ -s "$CACHE" ] && [ -s "$STAMP" ]; then
+    last_scan=$(cat "$STAMP")
+    case "$last_scan" in ''|*[!0-9]*) last_scan=0;; esac
+    if [ "$last_scan" -gt 0 ] && [ "$last_scan" -le "$(now)" ]; then
+        schedule_scan "$last_scan"
+    else
+        last_scan=0
+    fi
+fi
+failures=0
+grace=yes
+was_healthy=no
+last_uptime=
+cache_failed=no
+trap 'if [ -n "$scan_pid" ]; then kill "$scan_pid" 2>/dev/null; wait "$scan_pid" 2>/dev/null; fi; restore; exit 0' INT TERM
+
+log "Monitoring $TUNNEL ($DEVICE), check interval ${CHECK_INTERVAL}s"
+while :; do
+    if [ -n "$scan_pid" ] && ! kill -0 "$scan_pid" 2>/dev/null; then
+        last_scan=$(now)
+        wait "$scan_pid"
+        case $? in
+            0) schedule_scan "$last_scan"; cache_failed=no;;
+            75) next_scan=$((last_scan + 1));;
+            *) next_scan=$((last_scan + 60)); log "Scan failed; retry in 60 seconds";;
+        esac
+        scan_pid=
+    fi
+
+    if ! enabled; then
+        failures=0
+        grace=yes
+        was_healthy=no
+        last_uptime=
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    uptime=$(printf '%s\n' "$status" | awk '$1 == "uptime:" { print $2; exit }')
+    case "$uptime" in ''|*[!0-9]*) uptime=;; esac
+    if [ "$was_healthy" = yes ] && [ -n "$last_uptime" ] && [ -n "$uptime" ] && [ "$uptime" -lt "$last_uptime" ]; then
+        failures=0
+        grace=yes
+    fi
+    last_uptime=$uptime
+
+    if healthy; then
+        failures=0
+        was_healthy=yes
+    elif [ "$grace" = yes ]; then
+        was_healthy=no
+        log "Initial health check failed on $DEVICE; allowing one check interval"
+    elif wan_up; then
+        was_healthy=no
+        failures=$((failures + 1))
+        if [ "$failures" -le "$FAIL_THRESHOLD" ]; then
+            log "Health check failed on $DEVICE ($failures/$FAIL_THRESHOLD)"
+        fi
+        if [ "$failures" -ge "$FAIL_THRESHOLD" ] && [ "$cache_failed" = no ] && [ -s "$CACHE" ]; then
+            recover_locked "$(cat "$CACHE")" 8>"$BASE/recovery.lock"
+            case $? in
+                0) failures=0;;
+                75) :;;
+                *) cache_failed=yes; next_scan=$(($(now) + 60));;
+            esac
+        fi
+    else
+        was_healthy=no
+        failures=0
+    fi
+    grace=no
+
+    if [ -z "$scan_pid" ] && [ -n "$next_scan" ] && [ "$(now)" -ge "$next_scan" ] && wan_up; then
+        refresh 9>"$BASE/scan.lock" &
+        scan_pid=$!
+    fi
+    sleep "$CHECK_INTERVAL"
+done
