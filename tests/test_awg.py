@@ -24,7 +24,9 @@ print("WARP subnet sampling PASS")
 
 for kind in ("dns", "stun", "sip", "quic", ""):
     values, packet, tail = generate(f"profile={kind}")[0].split('"')
-    jc, low, high, *fixed = map(int, values.split())
+    label, params = values.split(" ", 1)
+    assert label in ("dns", "stun", "sip", "quic") and (not kind or label == kind)
+    jc, low, high, *fixed = map(int, params.split())
     assert 4 <= jc <= 6 and 10 <= low <= 50 and 20 <= high - low <= 100
     assert fixed == [0, 0, 1, 2, 3, 4, 0, 0] and not tail
     assert re.fullmatch(r"(<(b 0x([a-f0-9]{2})+|r[cd]? [0-9]+)>)+", packet)

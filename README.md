@@ -81,6 +81,8 @@ To stop monitoring a tunnel, rename its file to end in `.disabled` and restart t
 
 `warpscout-keenetic logs` shows entries from all monitors still available in the Keenetic system log. To see the latest 50 entries, run `warpscout-keenetic logs | tail -n 50`.
 
+During a search, the monitor reports the stage, attempt count, last endpoint and remaining time once a minute. ASC trials log the I1 profile name and junk parameters. If a candidate fails after `Applying`, the log identifies the failed check. A successful rollback restores the configuration from the start of that search, even if the tunnel was already offline.
+
 `stop` waits up to 15 seconds for all monitors to exit. If one is still running, the command returns an error and `restart` skips startup.
 
 ### Update

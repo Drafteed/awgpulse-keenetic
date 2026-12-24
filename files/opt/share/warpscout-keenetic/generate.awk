@@ -60,6 +60,6 @@ END {
         if (!profile) profile = profiles[pick(1,4)]
         jc = pick(4,6)
         low = pick(10,50)
-        print jc, low, low + pick(20,100), "0 0 1 2 3 4 0 0", "\"" packet(profile, hosts[pick(1,4)]) "\""
+        print profile, jc, low, low + pick(20,100), "0 0 1 2 3 4 0 0", "\"" packet(profile, hosts[pick(1,4)]) "\""
     }
 }

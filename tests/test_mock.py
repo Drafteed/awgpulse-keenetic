@@ -34,6 +34,12 @@ case "$2" in
         sed 's/warp.example/188.114.97.14/' config > live;;
     "interface Wireguard3 wireguard peer warp= endpoint "*)
         value=${2##* }
+        if [ "$value" = "$NEW" ]; then
+            case "$MODE" in
+                reject) exit 1;;
+                asc-mismatch) echo "6 10 50 0 0 1 2 3 4" > asc;;
+            esac
+        fi
         if [ "$MODE" = retry ] && [ "$value" = "$OLD" ] && [ ! -e retried ]; then
             touch retried; exit 1
         fi
@@ -56,6 +62,7 @@ case "$*" in
         else echo "warp= $(cat live)"; fi;;
     "show nwg3 latest-handshakes")
         case "$MODE" in
+            timeout) echo "warp= 0";;
             stale) echo "warp= 1";;
             alternate) case $(cat live) in *:854) echo "warp= 123";; *) echo "warp= 0";; esac;;
             *) echo "warp= 123";;
@@ -78,12 +85,18 @@ case "$MODE" in
     healthy) exit 0;;
     real) grep -q ':2408$' live && ! grep -Fxq "$OLD" live;;
     transient) [ "$(wc -l <ticks)" -gt 3 ];;
-    rollback|retry|unsupported|wan-loss|hostname) exit 1;;
+    rollback|retry|unsupported|wan-loss|hostname|timeout) exit 1;;
     retune) [ "$(grep -cx asc actions)" -ge 2 ];;
     tune|stop-tune|basic) ! cmp -s asc oldasc;;
     alternate) [ "$(cat live)" = "8.6.112.3:854" ];;
     cache) [ "$(cat live)" = "8.39.204.151:2408" ];;
     post-fail) [ "$(cat live)" = "$NEW" ] && [ "$(cat config)" = "$OLD" ];;
+    tune-fail|asc-mismatch)
+        ! cmp -s asc oldasc && [ "$(cat live)" = "$NEW" ] || exit 1
+        [ "$MODE" = asc-mismatch ] || [ "$(cat config)" = "$OLD" ];;
+    second-fail)
+        [ "$(cat live)" = "$NEW" ] || exit 1
+        [ "$(cat config)" = "$OLD" ] || { [ ! -e checked ] && touch checked; };;
     *) [ "$(cat live)" = "$NEW" ];;
 esac
 '''
@@ -103,6 +116,8 @@ def check(mode):
         asc = baseline
         if mode == "basic":
             asc = "6 10 50 0 0 1 2 3 4"
+        if mode in ("timeout", "tune-fail"):
+            asc = '1 1 2 0 0 1 2 3 4 0 0 "" "" "" "" ""'
         if mode == "unsupported":
             asc = "6 10 50 1 2 3 4 5 6"
         if mode == "wg":
@@ -140,8 +155,11 @@ esac
 exec /usr/bin/awk "$@"''')
         monitor = src.replace("/opt", tmp).replace("/tmp/warpscout-keenetic", tmp + "/run")
         monitor = monitor.replace("/bin/ndmc", str(bins / "ndmc"))
+        if mode == "timeout":
+            # Each mocked wg trial advances the clock by 30 seconds.
+            monitor = monitor.replace("cut -d. -f1 /proc/uptime", 'echo $(( $(grep -c "^wg " actions) * 30 ))')
         (path / "monitor").write_text(monitor)
-        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported")
+        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported", "timeout", "tune-fail", "asc-mismatch")
         (path / "test.conf").write_text(
             "TUNNEL=Wireguard3\nWAN=eth3\nPEER=warp=\nCHECK_INTERVAL=2\n"
             f"TUNE_ASC={'yes' if tune else 'no'}\nSAVE_CONFIG={'no' if mode=='no-save' else 'yes'}\n"
@@ -168,6 +186,33 @@ exec /usr/bin/awk "$@"''')
             if mode == "locked":
                 lock.close()
         actions = (path / "actions").read_text().splitlines()
+        reasons = {
+            "reject": f"ndmc failed to set endpoint {other}",
+            "asc-mismatch": "Configured ASC differs from expected profile",
+            "mismatch": f"Live endpoint {original}, expected {other}",
+            "post-fail": f"No ping reply on nwg3 after applying {other} (check 1/2)",
+            "tune-fail": f"No ping reply on nwg3 after applying {other} (check 1/2)",
+            "second-fail": f"No ping reply on nwg3 after applying {other} (check 2/2)",
+        }
+        if mode in reasons:
+            assert log.index(f"Applying {other}") < log.index(reasons[mode]) < log.index("Restoring "), log
+            assert f"Restored pre-search configuration for {original}" in log
+            assert "<b 0x" not in log
+        if mode == "tune-fail":
+            assert log.index("Trying new ASC parameters") < log.index(f"Applying {other}")
+        if mode == "timeout":
+            for phase in ("WARP endpoints", "ASC parameters"):
+                assert log.count(f"Searching {phase} (up to 300s)") == 1, log
+                assert log.count(f"Searching {phase}:") == 4, log
+                assert f"Searching {phase}: 2 tried, last " in log and "240s left" in log
+            assert "No working endpoint after 10 attempts" in log
+            assert "Trying new ASC parameters: Jc=" in log and " I1=" in log
+            assert "ASC search timed out after 10 endpoint attempts" in log
+            assert "<b 0x" not in log
+        if mode == "unsupported":
+            assert "unsupported or missing ASC" in log
+        if mode == "recover":
+            assert "Searching WARP endpoints:" not in log and "ASC parameters" not in log
         final = (path / "config").read_text().strip()
         profile = (path / "asc").read_text().strip()
         assert final.replace("warp.example", "188.114.97.14") == (path / "live").read_text().strip(), (mode, actions)
@@ -208,5 +253,6 @@ exec /usr/bin/awk "$@"''')
 
 for case in ("hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
              "no-save", "cache", "wg", "alternate", "stale", "mismatch", "post-fail", "wan-loss",
-             "rollback", "retry", "error", "stop", "unsupported", "basic", "tune", "retune", "stop-tune"):
+             "reject", "asc-mismatch", "second-fail", "tune-fail",
+             "rollback", "retry", "error", "stop", "unsupported", "basic", "tune", "retune", "stop-tune", "timeout"):
     check(case)

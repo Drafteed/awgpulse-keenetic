@@ -153,14 +153,13 @@ live() {
 
 # Keep I2-I5 and the optional KeeneticOS 5.2 timing and padding fields.
 new_asc() {
-    [ "$TUNE_ASC" = yes ] || return 1
     printf '%s\n' "$baseline" | awk '
         {
             gsub(/ "(<(b 0x[0-9a-fA-F]+|r[cd]? [0-9]+|t)>)*"/, " I")
             if ($0 !~ /^[0-9]+ [0-9]+ [0-9]+ 0 0 1 2 3 4( 0 0 I I I I I( I( [0-9]+)+ [01] [01])?)?$/) exit 1
             if (NF!=9 && NF!=16 && NF!=31) exit 1
-        }' || return 1
-    prefix=$(awk -f "$DATA/generate.awk" "$DATA/quic.txt") || return 1
+        }' || { log "Skipping ASC tuning: unsupported or missing ASC"; return 1; }
+    prefix=$(awk -f "$DATA/generate.awk" "$DATA/quic.txt") || { log "ASC generation failed"; return 1; }
     case "$baseline" in
         *\"*) printf '%s\n' "$prefix${baseline#*\"*\"}";;
         *) printf '%s\n' "$prefix"' "" "" "" ""';;
@@ -169,13 +168,16 @@ new_asc() {
 
 # Apply through Keenetic only for an ASC change, a confirmed winner or rollback.
 apply() {
-    ndm "interface $TUNNEL down" >/dev/null || return 1
+    ndm "interface $TUNNEL down" >/dev/null || { log "ndmc failed to bring $TUNNEL down"; return 1; }
     result=0
     if [ -n "$2" ]; then
-        ndm "interface $TUNNEL wireguard asc $2" >/dev/null || result=1
+        ndm "interface $TUNNEL wireguard asc $2" >/dev/null || { log "ndmc failed to set ASC"; result=1; }
     fi
-    ndm "interface $TUNNEL wireguard peer $PEER endpoint $1" >/dev/null || result=1
-    ndm "interface $TUNNEL up" >/dev/null || return 1
+    ndm "interface $TUNNEL wireguard peer $PEER endpoint $1" >/dev/null || {
+        log "ndmc failed to set endpoint $1"
+        result=1
+    }
+    ndm "interface $TUNNEL up" >/dev/null || { log "ndmc failed to bring $TUNNEL up"; return 1; }
     [ "$result" = 0 ] || return 1
     pause "$RECOVERY_DELAY"
 }
@@ -198,6 +200,7 @@ restore() {
         if apply "$original" "$restore_asc" &&
             [ "$(configured)" = "$snapshot" ] &&
             restored_endpoint; then
+            log "Restored pre-search configuration for $original"
             original=
             return 0
         fi
@@ -206,18 +209,43 @@ restore() {
     return 1
 }
 
+begin_search() {
+    phase=$1
+    attempts=0
+    tick=$(now)
+    deadline=$((tick + 300))
+    next_report=$((tick + 60))
+    log "Searching $phase (up to 300s)"
+}
+
+within_deadline() {
+    tick=$(now)
+    [ "$tick" -lt "$deadline" ] || return 1
+    if [ "$tick" -ge "$next_report" ]; then
+        log "Searching $phase: $attempts tried, last $candidate, $((deadline - tick))s left"
+        next_report=$((tick + 60))
+    fi
+}
+
+ready() {
+    enabled || { log "Stopping recovery: tunnel or peer unavailable"; return 1; }
+    wan_up || { log "Stopping recovery: WAN unavailable"; return 1; }
+}
+
 # A successful wg set changes only the kernel. ndmc still shows the old address.
 # Return 1 to try the next address or 2 to abort recovery.
 try_endpoint() {
     candidate=$1
-    enabled && wan_up || return 2
-    started=$(date +%s) || return 2
-    ip link set dev "$DEVICE" down || return 2
+    ready || return 2
+    attempts=$((attempts + 1))
+    started=$(date +%s) || { log "Cannot read system time"; return 2; }
+    ip link set dev "$DEVICE" down || { log "Cannot bring $DEVICE down"; return 2; }
     if ! wg set "$DEVICE" peer "$PEER" endpoint "$1"; then
+        log "Cannot set $1 on $DEVICE"
         ip link set dev "$DEVICE" up
         return 2
     fi
-    ip link set dev "$DEVICE" up || return 2
+    ip link set dev "$DEVICE" up || { log "Cannot bring $DEVICE up"; return 2; }
     ping -I "$DEVICE" -c 1 -W "$PROBE_TIMEOUT" "${PING_TARGETS%% *}" >/dev/null 2>&1 || :
     [ "$(live latest-handshakes)" -ge "$started" ] 2>/dev/null || return 1
     [ "$(live endpoints)" = "$1" ] || return 1
@@ -233,7 +261,7 @@ search() {
         case $? in 0) return 0;; 2) return 2;; esac
     done
 
-    addresses=$(awk -v count="$1" -f "$DATA/generate.awk") || return 2
+    addresses=$(awk -v count="$1" -f "$DATA/generate.awk") || { log "Address generation failed"; return 2; }
     sample=$(printf '%s\n' "$addresses" | head -n 12)
     primary="2408 500 1701 4500"
     alternate="854 859 864 878 880 890 891 894 903 908 928 934 939 942 943 945 946 955 968 987
@@ -245,7 +273,7 @@ search() {
         for ip in $sample; do
             open=
             for port in $ports; do
-                [ "$(now)" -lt "$deadline" ] || return 1
+                within_deadline || return 1
                 try_endpoint "$ip:$port"
                 case $? in 0) return 0;; 2) return 2;; esac
             done
@@ -254,7 +282,7 @@ search() {
     done
     for ip in $addresses; do
         for port in $open; do
-            [ "$(now)" -lt "$deadline" ] || return 1
+            within_deadline || return 1
             try_endpoint "$ip:$port"
             case $? in 0) return 0;; 2) return 2;; esac
         done
@@ -262,14 +290,27 @@ search() {
     return 1
 }
 
+verify_config() {
+    actual=$(configured) || { log "Cannot verify running configuration"; return 1; }
+    [ "${actual%%|*}" = "$1" ] || { log "Configured endpoint ${actual%%|*}, expected $1"; return 1; }
+    [ "${actual#*|}" = "$profile" ] || { log "Configured ASC differs from expected profile"; return 1; }
+}
+
+confirm() {
+    healthy || { log "No ping reply on $DEVICE after applying $candidate (check $1/2)"; return 1; }
+    [ "$1" = 1 ] || verify_config "$candidate" || return 1
+    actual=$(live endpoints)
+    [ "$actual" = "$candidate" ] || { log "Live endpoint ${actual:-missing}, expected $candidate"; return 1; }
+}
+
 commit_endpoint() {
-    enabled && wan_up && [ "$(configured)" = "$original|$profile" ] || return 1
+    ready && verify_config "$original" || return 1
     log "Applying $candidate"
     apply "$candidate" || return 1
-    enabled && healthy && [ "$(live endpoints)" = "$candidate" ] || return 1
+    enabled || { log "Tunnel or peer unavailable after applying $candidate"; return 1; }
+    confirm 1 || return 1
     pause "$CONFIRM_DELAY"
-    healthy && [ "$(configured)" = "$candidate|$profile" ] &&
-        [ "$(live endpoints)" = "$candidate" ] || return 1
+    confirm 2 || return 1
 
     original=
     printf '%s\n' "$candidate" $history | awk -v n="$CACHE_SIZE" '!seen[$0]++ && ++i<=n' > "$CACHE"
@@ -284,7 +325,7 @@ commit_endpoint() {
 
 trial() {
     profile=$baseline
-    deadline=$(($(now) + 300))
+    begin_search "WARP endpoints"
     search "$SAMPLES"
     case $? in
         0) commit_endpoint; return;;
@@ -292,27 +333,31 @@ trial() {
     esac
 
     # As in find-junk -n 1 -threshold 1, one working address is enough.
-    deadline=$(($(now) + 300))
+    log "No working endpoint after $attempts attempts"
+    [ "$TUNE_ASC" = yes ] || { log "ASC tuning disabled"; return 1; }
+    begin_search "ASC parameters"
     while [ "$(now)" -lt "$deadline" ]; do
         next=$(new_asc) || return 1
-        enabled && wan_up && [ "$(configured)" = "$original|$profile" ] || return 1
-        log "Trying new ASC parameters"
-        profile=$next
+        ready && verify_config "$original" || return 1
+        set -- $next
+        log "Trying new ASC parameters: Jc=$2 Jmin=$3 Jmax=$4 I1=$1"
+        profile=${next#* }
         restore_asc=$baseline
-        apply "$original" "$profile" && [ "$(configured)" = "$original|$profile" ] || return 1
+        apply "$original" "$profile" && verify_config "$original" || return 1
         search 1 "$original"
         case $? in
             0) commit_endpoint; return;;
             2) return 1;;
         esac
     done
+    log "ASC search timed out after $attempts endpoint attempts"
     return 1
 }
 
 recover() {
-    flock -n 8 || return 75
-    enabled && wan_up || return 1
-    healthy && return 0
+    flock -n 8 || { log "Waiting for another tunnel to finish recovery"; return 75; }
+    ready || return 1
+    if healthy; then log "Tunnel recovered before search"; return 0; fi
     snapshot=$(configured) && [ "$(wg show "$DEVICE" peers)" = "$PEER" ] || {
         log "Recovery requires one matching peer with an endpoint"
         return 1
