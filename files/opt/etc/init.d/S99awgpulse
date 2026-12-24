@@ -1,0 +1,92 @@
+#!/bin/sh
+
+SCRIPT=/opt/bin/awgpulse
+CONF_DIR=/opt/etc/awgpulse/conf.d
+RUN=/tmp/awgpulse
+
+running() {
+    [ -s "$1" ] || return 1
+    pid=$(cat "$1")
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    instance=${1##*/}
+    instance=${instance%.pid}
+    kill -0 "$pid" 2>/dev/null || return 1
+    args=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+    printf '%s\n' "$args" | grep -Fxq "$SCRIPT" &&
+    printf '%s\n' "$args" | grep -Fxq "$CONF_DIR/$instance.conf"
+}
+
+monitor_label() {
+    # Read the interface name without executing the configuration.
+    tunnel=$(sed -nE "s/^[[:space:]]*TUNNEL_INTERFACE=['\"]?(Wireguard[0-9]+)['\"]?[[:space:]]*(#.*)?$/\1/p" "$CONF_DIR/$1" 2>/dev/null | tail -n 1)
+    if [ -n "$tunnel" ]; then echo "$tunnel ($1)"; else echo "$1"; fi
+}
+
+start() {
+    mkdir -p "$RUN" || return 1
+    result=0
+    for conf in "$CONF_DIR"/*.conf; do
+        [ -f "$conf" ] || continue
+        name=${conf##*/}
+        pidfile=$RUN/${name%.conf}.pid
+        running "$pidfile" && continue
+        if ! tunnel=$("$SCRIPT" --validate "$conf"); then
+            result=1
+            continue
+        fi
+        "$SCRIPT" "$conf" </dev/null >/dev/null 2>&1 &
+        echo "$!" > "$pidfile"
+        sleep 1
+        if running "$pidfile"; then
+            echo "Started monitoring $tunnel ($name)"
+        else
+            rm -f "$pidfile"
+            echo "Failed to start monitoring $tunnel ($name). Run 'awgpulse logs' for details." >&2
+            result=1
+        fi
+    done
+    return "$result"
+}
+
+stop() {
+    remaining=15
+    for pidfile in "$RUN"/*.pid; do
+        [ -f "$pidfile" ] || continue
+        if running "$pidfile"; then
+            kill "$pid" || return 1
+        else
+            rm -f "$pidfile"
+        fi
+    done
+    for pidfile in "$RUN"/*.pid; do
+        [ -f "$pidfile" ] || continue
+        name=${pidfile##*/}
+        while running "$pidfile"; do
+            if [ "$remaining" -eq 0 ]; then
+                echo "Timed out stopping $name (PID $pid)" >&2
+                return 1
+            fi
+            sleep 1
+            remaining=$((remaining - 1))
+        done
+        echo "Stopped monitoring $(monitor_label "${name%.pid}.conf")"
+        rm -f "$pidfile"
+    done
+}
+
+status() {
+    for conf in "$CONF_DIR"/*.conf; do
+        [ -f "$conf" ] || continue
+        name=${conf##*/}
+        if running "$RUN/${name%.conf}.pid"; then state="Monitoring"; else state="Not monitoring"; fi
+        echo "$state $(monitor_label "$name")"
+    done
+}
+
+case "$1" in
+    start) start;;
+    stop) stop;;
+    restart) stop && start;;
+    check|status) status;;
+    *) echo "Usage: $0 {start|stop|restart|status|check}"; exit 1;;
+esac

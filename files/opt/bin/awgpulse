@@ -1,0 +1,452 @@
+#!/bin/sh
+
+set -f
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+DATA=/opt/share/awgpulse
+CONF_DIR=/opt/etc/awgpulse/conf.d
+validate=no
+
+ndm() { LD_LIBRARY_PATH= /bin/ndmc -c "$1"; }
+
+case "$1" in
+    start|stop|restart|check|status)
+        exec /opt/etc/init.d/S99awgpulse "$1"
+        ;;
+    logs)
+        entries=$(ndm "show log once") || { echo "Cannot read system log" >&2; exit 1; }
+        # ndmc wraps long messages onto indented lines without a timestamp or tag.
+        printf '%s\n' "$entries" | awk '
+            {
+                sub(/[[:space:]]+$/, "")
+                header = ($4 ~ /^[0-9]+:[0-9]+:[0-9]+\]?$/)
+                if (!header && /^[[:space:]]/) {
+                    sub(/^[[:space:]]+/, "")
+                    if (entry != "") entry = entry " " $0
+                    next
+                }
+                if (entry != "") print entry
+                entry = ""
+                if (header && $5 ~ /^awgpulse(\[[0-9]+\])?:$/) entry = $0
+            }
+            END { if (entry != "") print entry }
+        '
+        exit $?
+        ;;
+    config)
+        file=${2:-warp.conf}
+        file=${file#"$CONF_DIR/"}
+        case "$file" in ''|.|..|*/*|*[!a-zA-Z0-9._-]*) echo "Invalid config filename" >&2; exit 1;; esac
+        case "$file" in *.conf) ;; *) file=$file.conf;; esac
+        exec vi "$CONF_DIR/$file"
+        ;;
+    --validate) validate=yes; shift;;
+    ''|-h|--help)
+        echo "Usage: awgpulse {config [file]|start|stop|restart|status|check|logs}"
+        exit 0
+        ;;
+esac
+
+CONF=$1
+BASE=/tmp/awgpulse
+
+HEALTH_CHECK_INTERVAL=30
+FAILURES_BEFORE_RECOVERY=3
+TUNNEL_PING_TARGETS="1.1.1.1 9.9.9.9"
+WAN_PING_TARGETS="9.9.9.9 1.1.1.1"
+ENDPOINT_SEARCH_TIMEOUT=120
+IPS_PER_SUBNET=5
+ENDPOINT_CACHE_SIZE=10
+ENDPOINT_PROBE_TIMEOUT=1
+AUTO_TUNE_ASC=yes
+ASC_SEARCH_TIMEOUT=300
+ASC_PROFILE_TIMEOUT=30
+POST_APPLY_TIMEOUT=10
+SAVE_ROUTER_CONFIG=yes
+
+NAME=${CONF##*/}
+NAME=${NAME%.conf}
+log() { logger -t awgpulse "[$NAME/${TUNNEL_INTERFACE:-?}] $*"; }
+die() { echo "$NAME: $*" >&2; log "$*"; exit 1; }
+
+[ -r "$CONF" ] && . "$CONF" || die "Cannot load configuration"
+case "$TUNNEL_INTERFACE" in Wireguard[0-9]*) ;; *) die "Invalid TUNNEL_INTERFACE";; esac
+INDEX=${TUNNEL_INTERFACE#Wireguard}
+case "$INDEX" in ''|*[!0-9]*) die "Invalid TUNNEL_INTERFACE";; esac
+[ -n "$WAN_INTERFACE" ] && [ -n "$PEER_PUBLIC_KEY" ] || die "Configure WAN_INTERFACE and PEER_PUBLIC_KEY"
+[ -n "$TUNNEL_PING_TARGETS" ] && [ -n "$WAN_PING_TARGETS" ] || die "Configure TUNNEL_PING_TARGETS and WAN_PING_TARGETS"
+case "$WAN_INTERFACE" in *[!a-zA-Z0-9._-]*) die "Invalid WAN_INTERFACE";; esac
+for value in "$HEALTH_CHECK_INTERVAL" "$FAILURES_BEFORE_RECOVERY" "$ENDPOINT_SEARCH_TIMEOUT" \
+    "$IPS_PER_SUBNET" "$ENDPOINT_CACHE_SIZE" "$ENDPOINT_PROBE_TIMEOUT" \
+    "$ASC_SEARCH_TIMEOUT" "$ASC_PROFILE_TIMEOUT" "$POST_APPLY_TIMEOUT"; do
+    case "$value" in ''|*[!0-9]*|0*|??????????*) die "Invalid numeric setting: $value";; esac
+done
+for flag in "$SAVE_ROUTER_CONFIG" "$AUTO_TUNE_ASC"; do
+    case "$flag" in yes|no) ;; *) die "Expected yes or no";; esac
+done
+[ "$IPS_PER_SUBNET" -le 256 ] || die "IPS_PER_SUBNET must be between 1 and 256"
+for cmd in wg ip ping flock; do
+    command -v "$cmd" >/dev/null || die "Missing dependency: $cmd"
+done
+
+if [ "$validate" = yes ]; then
+    ip link show dev "$WAN_INTERFACE" >/dev/null 2>&1 || log "Waiting for WAN interface $WAN_INTERFACE"
+    status=$(ndm "show interface $TUNNEL_INTERFACE") || die "Tunnel $TUNNEL_INTERFACE not found"
+    printf '%s\n' "$status" | grep -Fq "$PEER_PUBLIC_KEY" || die "Peer not found in $TUNNEL_INTERFACE"
+    printf '%s\n' "$TUNNEL_INTERFACE"
+    exit 0
+fi
+DEVICE=nwg$INDEX
+RUN=$BASE/$TUNNEL_INTERFACE
+CACHE=$RUN/history
+mkdir -p "$RUN" || exit 1
+exec 7>"$RUN/monitor.lock"
+flock -n 7 || die "Tunnel already monitored"
+
+now() { cut -d. -f1 /proc/uptime; }
+reachable() {
+    for target in $2; do
+        timeout=2
+        if [ -n "$3" ]; then
+            remaining=$(($3 - $(now)))
+            [ "$remaining" -gt 0 ] || return 1
+            [ "$remaining" -ge 2 ] || timeout=1
+        fi
+        ping -I "$1" -c 1 -W "$timeout" "$target" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+healthy() { reachable "$DEVICE" "$TUNNEL_PING_TARGETS" "$1"; }
+wan_up() { reachable "$WAN_INTERFACE" "$WAN_PING_TARGETS"; }
+
+# Waiting for a background sleep lets TERM interrupt long delays.
+pause() {
+    sleep "$1" &
+    sleeper=$!
+    wait "$sleeper"
+    sleeper=
+}
+
+# Check immediately. Only sleep when a failed check returned within the same second.
+wait_for() {
+    checked=$(now)
+    expires=$((checked + POST_APPLY_TIMEOUT))
+    while [ "$checked" -lt "$expires" ]; do
+        "$@" && return 0
+        [ "$(now)" != "$checked" ] || pause 1
+        checked=$(now)
+    done
+    return 1
+}
+
+enabled() {
+    status=$(ndm "show interface $TUNNEL_INTERFACE") || return 1
+    uptime=$(printf '%s\n' "$status" | awk -v peer="$PEER_PUBLIC_KEY" '
+        /^[[:space:]]*state:[[:space:]]*up$/ { up=1 }
+        /^[[:space:]]*enabled:[[:space:]]*yes$/ { enabled=1 }
+        index($0, peer) { found=1 }
+        $1 == "uptime:" && !seen { seconds=$2; seen=1 }
+        END {
+            if (!up || !enabled || !found) exit 1
+            if (seconds ~ /^[0-9]+$/) print seconds
+        }
+    ')
+}
+
+# ip link cycles the whole device. Only touch a tunnel with one matching peer.
+configured() {
+    ndm "show running-config" | awk -v iface="$TUNNEL_INTERFACE" -v peer="$PEER_PUBLIC_KEY" '
+        $1=="interface" { active=($2==iface) }
+        active && $1=="wireguard" && $2=="peer" { peers++; key=$3 }
+        active && $1=="endpoint" { ep=$2 }
+        active && $1=="wireguard" && $2=="asc" {
+            sub(/^[[:space:]]*wireguard[[:space:]]+asc[[:space:]]+/, "")
+            asc=$0
+        }
+        END {
+            if (peers!=1 || key!=peer || ep=="") exit 1
+            print ep "|" asc
+        }'
+}
+
+live() {
+    wg show "$DEVICE" "$1" | awk -v peer="$PEER_PUBLIC_KEY" '$1==peer { print $2 }'
+}
+
+# Keep I2-I5 and the optional KeeneticOS 5.2 timing and padding fields.
+new_asc() {
+    printf '%s\n' "$baseline" | awk '
+        {
+            gsub(/ "(<(b 0x[0-9a-fA-F]+|r[cd]? [0-9]+|t)>)*"/, " I")
+            if ($0 !~ /^[0-9]+ [0-9]+ [0-9]+ 0 0 1 2 3 4( 0 0 I I I I I( I( [0-9]+)+ [01] [01])?)?$/) exit 1
+            if (NF!=9 && NF!=16 && NF!=31) exit 1
+        }' || { log "Skipping ASC tuning: unsupported or missing ASC"; return 1; }
+    prefix=$(awk -v previous="$i1" -f "$DATA/generate.awk" "$DATA/quic.txt" "$DATA/quic-ozon.txt") || {
+        log "ASC generation failed"
+        return 1
+    }
+    case "$baseline" in
+        *\"*) printf '%s\n' "$prefix${baseline#*\"*\"}";;
+        *) printf '%s\n' "$prefix"' "" "" "" ""';;
+    esac
+}
+
+# Apply through Keenetic only for an ASC change, a confirmed winner or rollback.
+apply() {
+    ndm "interface $TUNNEL_INTERFACE down" >/dev/null || { log "ndmc failed to bring $TUNNEL_INTERFACE down"; return 1; }
+    result=0
+    if [ -n "$2" ]; then
+        ndm "interface $TUNNEL_INTERFACE wireguard asc $2" >/dev/null || { log "ndmc failed to set ASC"; result=1; }
+    fi
+    ndm "interface $TUNNEL_INTERFACE wireguard peer $PEER_PUBLIC_KEY endpoint $1" >/dev/null || {
+        log "ndmc failed to set endpoint $1"
+        result=1
+    }
+    ndm "interface $TUNNEL_INTERFACE up" >/dev/null || { log "ndmc failed to bring $TUNNEL_INTERFACE up"; return 1; }
+    [ "$result" = 0 ]
+}
+
+restored_endpoint() {
+    actual=$(live endpoints)
+    [ "$actual" = "$original" ] && return 0
+    # A configured hostname resolves to a numeric endpoint in the kernel.
+    case "${original%:*}" in *[!0-9.]*) ;; *) return 1;; esac
+    [ -n "$actual" ] && [ "$actual" = "$(ndm "show interface $TUNNEL_INTERFACE" | awk '
+        $1=="remote-endpoint-address:" { ip=$2 }
+        $1=="remote-port:" { port=$2 }
+        END { if (ip && port) print (ip ~ /:/ ? "[" ip "]" : ip) ":" port }')" ]
+}
+
+restore() {
+    [ -n "$original" ] || return 0
+    log "Restoring $original"
+    for attempt in 1 2; do
+        if apply "$original" "$restore_asc" &&
+            [ "$(configured)" = "$snapshot" ] &&
+            wait_for restored_endpoint; then
+            log "Restored pre-search configuration for $original"
+            original=
+            return 0
+        fi
+        log "Restore attempt $attempt failed"
+    done
+    return 1
+}
+
+begin_search() {
+    phase=$1
+    attempts=0
+    tick=$(now)
+    deadline=$((tick + $2))
+    probe_deadline=$deadline
+    next_report=$((tick + 60))
+    log "Searching $phase (up to ${2}s)"
+}
+
+within_deadline() {
+    tick=$(now)
+    [ "$tick" -lt "$deadline" ] && [ "$tick" -lt "$probe_deadline" ] || return 1
+    if [ "$tick" -ge "$next_report" ]; then
+        log "Searching $phase: $attempts tried, last $candidate, $((deadline - tick))s left"
+        next_report=$((tick + 60))
+    fi
+}
+
+ready() {
+    enabled || { log "Stopping recovery: tunnel or peer unavailable"; return 1; }
+    wan_up || { log "Stopping recovery: WAN unavailable"; return 1; }
+}
+
+# A successful wg set changes only the kernel. ndmc still shows the old address.
+# Return 1 to try the next address or 2 to abort recovery.
+try_endpoint() {
+    candidate=$1
+    ready || return 2
+    attempts=$((attempts + 1))
+    started=$(date +%s) || { log "Cannot read system time"; return 2; }
+    ip link set dev "$DEVICE" down || { log "Cannot bring $DEVICE down"; return 2; }
+    if ! wg set "$DEVICE" peer "$PEER_PUBLIC_KEY" endpoint "$1"; then
+        log "Cannot set $1 on $DEVICE"
+        ip link set dev "$DEVICE" up
+        return 2
+    fi
+    ip link set dev "$DEVICE" up || { log "Cannot bring $DEVICE up"; return 2; }
+    ping -I "$DEVICE" -c 1 -W "$ENDPOINT_PROBE_TIMEOUT" "${TUNNEL_PING_TARGETS%% *}" >/dev/null 2>&1 || :
+    [ "$(live latest-handshakes)" -ge "$started" ] 2>/dev/null || return 1
+    [ "$(live endpoints)" = "$1" ] || return 1
+    open="$open $port"
+    healthy && [ "$(live endpoints)" = "$1" ]
+}
+
+search() {
+    for ep in $2 $history; do
+        within_deadline || return 1
+        try_endpoint "$ep"
+        case $? in 0) return 0;; 2) return 2;; esac
+    done
+
+    addresses=$(awk -v count="$1" -f "$DATA/generate.awk") || { log "Address generation failed"; return 2; }
+    sample=$(printf '%s\n' "$addresses" | head -n 12)
+    primary="2408 500 1701 4500"
+    alternate="854 859 864 878 880 890 891 894 903 908 928 934 939 942 943 945 946 955 968 987
+        988 1002 1010 1014 1018 1070 1074 1180 1387 1843 2371 2506 3138 3476 3581
+        3854 4177 4198 4233 5279 5956 7103 7152 7156 7281 7559 8319 8742 8854 8886"
+
+    # Discover ports on up to 12 addresses. A working tunnel wins immediately.
+    for ports in "$primary" "$alternate"; do
+        for ip in $sample; do
+            open=
+            for port in $ports; do
+                within_deadline || return 1
+                try_endpoint "$ip:$port"
+                case $? in 0) return 0;; 2) return 2;; esac
+            done
+            [ -z "$open" ] || break 2
+        done
+    done
+    for ip in $addresses; do
+        for port in $open; do
+            within_deadline || return 1
+            try_endpoint "$ip:$port"
+            case $? in 0) return 0;; 2) return 2;; esac
+        done
+    done
+    return 1
+}
+
+verify_config() {
+    actual=$(configured) || { log "Cannot verify running configuration"; return 1; }
+    [ "${actual%%|*}" = "$1" ] || { log "Configured endpoint ${actual%%|*}, expected $1"; return 1; }
+    [ "${actual#*|}" = "$profile" ] || { log "Configured ASC differs from expected profile"; return 1; }
+}
+
+confirm() {
+    enabled || { reason="Tunnel or peer unavailable"; return 1; }
+    healthy "$expires" || { reason="No ping reply on $DEVICE"; return 1; }
+    actual=$(live endpoints)
+    [ "$actual" = "$candidate" ] || { reason="Live endpoint ${actual:-missing}, expected $candidate"; return 1; }
+}
+
+commit_endpoint() {
+    ready && verify_config "$original" || return 1
+    log "Applying $candidate"
+    apply "$candidate" || return 1
+    wait_for confirm || { log "$reason after applying $candidate (timeout ${POST_APPLY_TIMEOUT}s)"; return 1; }
+    verify_config "$candidate" || return 1
+
+    original=
+    printf '%s\n' "$candidate" $history | awk -v n="$ENDPOINT_CACHE_SIZE" '!seen[$0]++ && ++i<=n' > "$CACHE"
+    if [ "$SAVE_ROUTER_CONFIG" = no ]; then
+        log "Recovered $candidate (not saved)"
+    elif ndm "system configuration save" >/dev/null; then
+        log "Recovered and saved $candidate"
+    else
+        log "Recovered $candidate, but configuration save failed"
+    fi
+}
+
+trial() {
+    profile=$baseline
+    begin_search "WARP endpoints" "$ENDPOINT_SEARCH_TIMEOUT"
+    search "$IPS_PER_SUBNET"
+    case $? in
+        0) commit_endpoint; return;;
+        2) return 1;;
+    esac
+
+    # As in find-junk -n 1 -threshold 1, one working address is enough.
+    log "No working endpoint after $attempts attempts"
+    [ "$AUTO_TUNE_ASC" = yes ] || { log "ASC tuning disabled"; return 1; }
+    begin_search "ASC parameters" "$ASC_SEARCH_TIMEOUT"
+    i1=
+    while [ "$(now)" -lt "$deadline" ]; do
+        next=$(new_asc) || return 1
+        ready && verify_config "$original" || return 1
+        set -- $next
+        i1=$1
+        log "Trying new ASC parameters: Jc=$2 Jmin=$3 Jmax=$4 I1=$i1 (up to ${ASC_PROFILE_TIMEOUT}s)"
+        profile=${next#* }
+        restore_asc=$baseline
+        apply "$original" "$profile" || return 1
+        wait_for enabled || { log "Tunnel or peer unavailable after applying ASC"; return 1; }
+        verify_config "$original" || return 1
+        probe_deadline=$(($(now) + ASC_PROFILE_TIMEOUT))
+        search 1 "$original"
+        case $? in
+            0) commit_endpoint; return;;
+            2) return 1;;
+        esac
+    done
+    log "ASC search timed out after $attempts endpoint attempts"
+    return 1
+}
+
+recover() {
+    flock -n 8 || { log "Waiting for another tunnel to finish recovery"; return 75; }
+    ready || return 1
+    if healthy; then log "Tunnel recovered before search"; return 0; fi
+    snapshot=$(configured) && [ "$(wg show "$DEVICE" peers)" = "$PEER_PUBLIC_KEY" ] || {
+        log "Recovery requires one matching peer with an endpoint"
+        return 1
+    }
+    history=$(grep -E '^[0-9]+(\.[0-9]+){3}:[0-9]+$' "$CACHE" 2>/dev/null)
+    baseline=${snapshot#*|}
+    restore_asc=
+    original=${snapshot%%|*}
+    if trial; then return 0; fi
+    restore || die "Failed to restore $original"
+    return 1
+}
+
+sleeper=
+original=
+trap '
+    trap "" INT TERM HUP
+    [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null
+    restore || exit 1
+    exit 0
+' INT TERM HUP
+
+log "Monitoring $TUNNEL_INTERFACE ($DEVICE), check interval ${HEALTH_CHECK_INTERVAL}s"
+failures=0
+grace=yes
+last_uptime=
+retry=60
+next_try=0
+while :; do
+    if ! enabled; then
+        grace=yes
+        failures=0
+        last_uptime=
+    else
+        if [ -n "$last_uptime" ] && [ -n "$uptime" ] && [ "$uptime" -lt "$last_uptime" ]; then
+            grace=yes
+        fi
+        last_uptime=
+        if healthy; then
+            failures=0
+            last_uptime=$uptime
+        elif [ "$grace" = yes ] || ! wan_up; then
+            failures=0
+        else
+            failures=$((failures + 1))
+            if [ "$failures" -le "$FAILURES_BEFORE_RECOVERY" ]; then
+                log "Health check failed on $DEVICE ($failures/$FAILURES_BEFORE_RECOVERY)"
+            fi
+            if [ "$failures" -ge "$FAILURES_BEFORE_RECOVERY" ] && [ "$(now)" -ge "$next_try" ]; then
+                recover 8>"$BASE/recovery.lock"
+                case $? in
+                    0) failures=0;;
+                    75) ;;
+                    *) log "Recovery failed; retry in $retry seconds"
+                       next_try=$(($(now) + retry))
+                       retry=$((retry * 2))
+                       [ "$retry" -le 900 ] || retry=900;;
+                esac
+            fi
+        fi
+        grace=no
+    fi
+    if [ "$failures" = 0 ]; then retry=60; next_try=0; fi
+    pause "$HEALTH_CHECK_INTERVAL"
+done
