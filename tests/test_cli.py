@@ -12,6 +12,7 @@ peer = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
+    (path / "share").symlink_to(root / "files/opt/share")
     bin_dir = path / "bin"
     conf_dir = path / "etc/awgpulse/conf.d"
     init_dir = path / "etc/init.d"
@@ -101,6 +102,12 @@ EOF
     validate(valid_config.replace("WAN_INTERFACE=eth3", "WAN_INTERFACE="), False)
     validate(valid_config.replace(peer, "wrong-key"), False)
     validate(valid_config.replace("Wireguard3", "Wireguard9"), False)
+    validate(valid_config + '\nENDPOINTS="192.0.2.1:443"\nPORTS=""\nFALLBACK_PORTS=""', True)
+    for endpoints in ("", " ", "192.0.2", "192.0.2.256", "192.0.2.01", "192.0.2.1/24",
+                      "192.0.2.0/33", "192.0.2.0/24:500", "192.0.2.1:0", "192.0.2.1:65536"):
+        validate(valid_config + f'\nENDPOINTS="{endpoints}"', False)
+    validate(valid_config + '\nPORTS=""', False)
+    validate(valid_config + '\nFALLBACK_PORTS="443 invalid"', False)
     for option in ('WAN_PING_TARGETS=""', "IPS_PER_SUBNET=0", "IPS_PER_SUBNET=257", "AUTO_TUNE_ASC=x",
                    "ENDPOINT_SEARCH_TIMEOUT=0", "ASC_SEARCH_TIMEOUT=-1", "ASC_PROFILE_TIMEOUT=0",
                    "SAVE_ROUTER_CONFIG=1", "ENDPOINT_PROBE_TIMEOUT=0", "POST_APPLY_TIMEOUT=-1", "ENDPOINT_CACHE_SIZE=no"):

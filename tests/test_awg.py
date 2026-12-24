@@ -8,24 +8,38 @@ import subprocess
 data = Path(__file__).resolve().parents[1] / "files/opt/share/awgpulse"
 
 
-def generate(option):
+def addresses(endpoints, action, history=""):
     return subprocess.check_output(
-        ["awk", "-v", option, "-f", "generate.awk", "quic.txt", "quic-ozon.txt"], cwd=data, text=True
+        ["awk", "-v", f"endpoints={endpoints}", "-v", "ports=443", "-v", "fallback=500",
+         "-v", f"action={action}", "-f", "endpoints.awk"], cwd=data, text=True, input=history
     ).splitlines()
 
 
 pools = """8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69
 162.159.192 162.159.195 188.114.96 188.114.97 188.114.98 188.114.99""".split()
+template = (data.parents[1] / "etc/awgpulse/conf.d/warp.conf").read_text()
 for size in (1, 5, 256):
-    ips = generate(f"count={size}")
+    ips = addresses(template.split('ENDPOINTS="')[1].split('"')[0], size)
     assert len(set(ips)) == len(ips) == 14 * size
     assert Counter(ip.rsplit(".", 1)[0] for ip in ips) == dict.fromkeys(pools, size)
     assert all(0 <= int(ip.split(".")[-1]) <= 255 for ip in ips)
 print("WARP subnet sampling PASS")
+mixed = "192.0.2.4/30 192.0.2.4/30 192.0.2.1 192.0.2.2:5555"
+assert sorted(addresses(mixed, 5)) == [f"192.0.2.{i}" for i in range(4, 8)]
+assert addresses(mixed, "filter", "192.0.2.1:500\n192.0.2.2:443\n192.0.2.2:5555\n192.0.2.6:443\n192.0.2.8:443\n") == [
+    "192.0.2.1:500", "192.0.2.2:5555", "192.0.2.6:443"]
+overlap = "192.0.2.4/31 192.0.2.4 192.0.2.4:51820"
+assert addresses(overlap, "hosts") == []
+assert addresses(overlap, 5) == ["192.0.2.5"]
+assert addresses(overlap, "filter", "192.0.2.4:443\n192.0.2.4:51820\n") == ["192.0.2.4:51820"]
+print("Custom endpoints and cache filtering PASS")
 
 profiles = ("dns", "stun", "sip-options", "sip-invite", "quic", "quic-ozon", "dns-icloud")
 for kind in (*profiles, ""):
-    values, packet, tail = generate(f"profile={kind}")[0].split('"')
+    values, packet, tail = subprocess.check_output(
+        ["awk", "-v", f"profile={kind}", "-v", "headers=0 0 1 2 3 4 0 0",
+         "-f", "generate.awk", "quic.txt", "quic-ozon.txt"], cwd=data, text=True
+    ).strip().split('"')
     label, params = values.split(" ", 1)
     assert label in profiles and (not kind or label == kind)
     jc, low, high, *fixed = map(int, params.split())

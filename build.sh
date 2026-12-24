@@ -31,7 +31,7 @@ Depends: wireguard-tools, flock
 Section: net
 Priority: optional
 Installed-Size: $size
-Description: WARP endpoint watchdog for KeeneticOS.
+Description: WireGuard and AmneziaWG tunnel watchdog for KeeneticOS.
 CONTROL
 tar -czf "$tmp/control.tar.gz" --owner=0 --group=0 --numeric-owner -C "$tmp/control" .
 tar -czf "$tmp/data.tar.gz" --mode='u+rwX,go+rX,go-w' --owner=0 --group=0 --numeric-owner -C "$tmp/data" .

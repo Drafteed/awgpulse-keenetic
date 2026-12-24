@@ -1,10 +1,10 @@
 # Keenetic AWG Pulse
 
-Keenetic AWG Pulse monitors Cloudflare WARP tunnels on KeeneticOS and automatically restores connectivity by switching endpoints or adjusting AmneziaWG settings.
+Keenetic AWG Pulse monitors WireGuard and AmneziaWG tunnels on KeeneticOS and restores connectivity by switching endpoints or adjusting AmneziaWG settings.
 
 ## Installation
 
-Requires Entware and a dedicated WARP tunnel with one peer and a configured endpoint. OPKG installs the dependencies automatically. If needed, [enable HTTPS support in OPKG](https://github.com/Entware/Entware/wiki/Using-HTTPS-with-opkg).
+Requires Entware and a dedicated tunnel with one peer and a configured endpoint. OPKG installs the dependencies automatically. If needed, [enable HTTPS support in OPKG](https://github.com/Entware/Entware/wiki/Using-HTTPS-with-opkg).
 
 ```sh
 mkdir -p /opt/etc/opkg
@@ -19,7 +19,7 @@ To find `TUNNEL_INTERFACE`, list the WireGuard interfaces and their descriptions
 ndmc -c "show running-config" | awk '$1 == "interface" { wg = ($2 ~ /^Wireguard[0-9]+$/) } wg && ($1 == "interface" || $1 == "description")'
 ```
 
-For example, if your WARP tunnel is listed under `interface Wireguard3`, set `TUNNEL_INTERFACE=Wireguard3`. Check `WAN_INTERFACE` and `PEER_PUBLIC_KEY` before starting the service.
+For example, if your tunnel is listed under `interface Wireguard3`, set `TUNNEL_INTERFACE=Wireguard3`. Check `WAN_INTERFACE` and `PEER_PUBLIC_KEY`. The bundled configuration targets Cloudflare WARP. For another peer, [replace the endpoints and ports](#endpoints) before starting.
 
 ```sh
 awgpulse config
@@ -36,12 +36,15 @@ Each tunnel has a separate [configuration file](files/opt/etc/awgpulse/conf.d/wa
 | `WAN_INTERFACE` | Auto-detected or empty | Linux interface for WAN health checks |
 | `TUNNEL_INTERFACE` | `Wireguard0` | Keenetic interface |
 | `PEER_PUBLIC_KEY` | WARP public key | Only peer on the tunnel |
+| `ENDPOINTS` | 14 WARP subnets | IPv4 addresses, CIDR subnets or fixed `IP:port` pairs |
+| `PORTS` | `2408 500 1701 4500` | Primary UDP ports for entries without a port |
+| `FALLBACK_PORTS` | 50 additional ports | Optional UDP ports to try after the primary ports |
+| `IPS_PER_SUBNET` | 5 | Random IPv4 addresses per subnet in the initial search (1–256) |
 | `HEALTH_CHECK_INTERVAL` | 30 | Seconds between health checks |
 | `FAILURES_BEFORE_RECOVERY` | 3 | Consecutive failures after the initial grace check |
 | `TUNNEL_PING_TARGETS` | `1.1.1.1 9.9.9.9` | Tunnel targets. One reply is enough |
 | `WAN_PING_TARGETS` | `9.9.9.9 1.1.1.1` | WAN targets. One reply is enough |
 | `ENDPOINT_SEARCH_TIMEOUT` | 120 | Seconds to search for endpoints with the current settings, including cached endpoints |
-| `IPS_PER_SUBNET` | 5 | Random IPv4 addresses per WARP subnet in the initial search (1–256) |
 | `ENDPOINT_CACHE_SIZE` | 10 | Successful endpoints to remember per interface until reboot |
 | `ENDPOINT_PROBE_TIMEOUT` | 1 | Seconds to wait for the first ping on each candidate |
 | `AUTO_TUNE_ASC` | yes | Try new AmneziaWG parameters if endpoint recovery fails |
@@ -50,11 +53,31 @@ Each tunnel has a separate [configuration file](files/opt/etc/awgpulse/conf.d/wa
 | `POST_APPLY_TIMEOUT` | 10 | Seconds to wait for the tunnel to come up after applying settings |
 | `SAVE_ROUTER_CONFIG` | yes | Save the router's entire running configuration after recovery |
 
+### Endpoints
+
+All endpoints must serve the same peer. This example uses a different port on each address.
+
+```sh
+ENDPOINTS="203.0.113.10:443 203.0.113.20:51820"
+PORTS=""
+FALLBACK_PORTS=""
+```
+
+You can mix addresses, subnets and fixed pairs. Here the monitor tries port 443 on the first address and a random sample from the subnet, then falls back to 51820. An explicit port takes precedence even if the address also belongs to a listed subnet.
+
+```sh
+ENDPOINTS="203.0.113.10 192.0.2.0/24 203.0.113.20:8443"
+PORTS="443"
+FALLBACK_PORTS="51820"
+```
+
+Set `TUNNEL_PING_TARGETS` to addresses reachable through this tunnel. For plain WireGuard, set `AUTO_TUNE_ASC=no`.
+
 ### Recovery
 
 Recovery starts after consecutive failed checks while the WAN is online. The monitor tries recently successful endpoints first, then searches for new ones. Each attempt briefly interrupts the tunnel.
 
-If the search fails and `AUTO_TUNE_ASC=yes`, the monitor tries new ASC settings on compatible AmneziaWG tunnels. It randomly selects an I1 profile from `dns`, `dns-icloud`, `stun`, `sip-options`, `sip-invite`, `quic`, skipping the previous profile.
+If the search fails and `AUTO_TUNE_ASC=yes`, the monitor varies only `Jc`, `Jmin`, `Jmax` and `I1` on compatible AmneziaWG tunnels. It randomly selects an I1 profile from `dns`, `dns-icloud`, `stun`, `sip-options`, `sip-invite`, `quic` and `quic-ozon`, skipping the previous profile.
 
 The monitor verifies connectivity before saving changes. **By default, recovery saves the router's entire running configuration.** Set `SAVE_ROUTER_CONFIG=no` to save changes manually.
 
@@ -62,7 +85,7 @@ If recovery fails or is interrupted, the monitor restores the previous settings.
 
 ### Multiple tunnels
 
-Use one `.conf` file per tunnel in `/opt/etc/awgpulse/conf.d/`. Each file must specify a different `TUNNEL_INTERFACE` and one WARP peer.
+Use one `.conf` file per tunnel in `/opt/etc/awgpulse/conf.d/`. Each file must specify a different `TUNNEL_INTERFACE` and one peer.
 
 ```sh
 cd /opt/etc/awgpulse/conf.d/

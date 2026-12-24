@@ -8,6 +8,7 @@ import time
 
 root = Path(__file__).resolve().parents[1]
 src = (root / "files/opt/bin/awgpulse").read_text()
+template = (root / "files/opt/etc/awgpulse/conf.d/warp.conf").read_text()
 original = "188.114.97.14:2408"
 other = "8.6.112.3:2408"
 tail = ' "<r 32>" "<rd 8>" "<rc 12>" "<t><r 8>" "" 0 32 110 130 4 6 170 190 8 12 18 22 0 0'
@@ -102,7 +103,9 @@ case "$MODE" in
     transient) [ "$(wc -l <ticks)" -gt 3 ];;
     rollback|retry|unsupported|wan-loss|hostname|timeout) exit 1;;
     retune) [ "$(grep -cx asc actions)" -ge 2 ];;
-    tune|basic) ! cmp -s asc oldasc;;
+    tune|basic|custom-asc) ! cmp -s asc oldasc;;
+    fixed) [ "$(cat live)" = "203.0.113.12:51820" ];;
+    hosts) [ "$(cat live)" = "203.0.113.12:443" ];;
     stop-tune) [ "$(grep -cx down actions)" -eq 1 ];;
     alternate) [ "$(cat live)" = "8.6.112.3:854" ];;
     cache) [ "$(cat live)" = "8.39.204.151:2408" ];;
@@ -132,7 +135,9 @@ def check(mode, **timers):
         if mode in ("timeout", "tune-fail"):
             asc = '1 1 2 0 0 1 2 3 4 0 0 "" "" "" "" ""'
         if mode == "unsupported":
-            asc = "6 10 50 1 2 3 4 5 6"
+            asc = "6 10 50 1 2 3 4 5"
+        if mode == "custom-asc":
+            asc = '3 15 37 31 52 128-200 300 400 500 11 22 "<r 12>"' + tail
         if mode == "wg":
             asc = ""
         for file in ("asc", "oldasc"):
@@ -141,7 +146,9 @@ def check(mode, **timers):
             (path / file).touch()
         (path / "clock").write_text("0")
         if mode == "cache":
-            (run / "history").write_text("8.39.204.151:2408\n")
+            (run / "history").write_text("203.0.113.1:2408\n8.39.204.151:9\n8.39.204.151:2408\n")
+        if mode in ("fixed", "custom-asc"):
+            (run / "history").write_text(f"{original}\n203.0.113.12:443\n")
         if mode == "timeout":
             (run / "history").write_text(f"{other}\n8.39.204.151:2408\n")
         if mode == "locked":
@@ -167,7 +174,6 @@ if [ "$1" != 2 ]; then echo $(( $(cat clock) + $1 )) > clock; fi
 exec /bin/sleep 0.02''')
         mock("awk", '''
 case "$*" in
-    *count=*) if [ "$MODE" != real ]; then echo 8.6.112.3; exit; fi;;
     *quic-ozon.txt)
         case "$MODE" in
             tune) set -- -v profile=quic-ozon "$@";;
@@ -183,16 +189,28 @@ exec /usr/bin/awk "$@"''')
         elif mode in ("recover", "slow", "slow-up", "post-fail", "tune-fail", "mismatch"):
             monitor = monitor.replace("cut -d. -f1 /proc/uptime", "cat clock")
         (path / "monitor").write_text(monitor)
-        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported", "timeout", "tune-fail", "asc-mismatch")
+        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported", "timeout", "tune-fail", "asc-mismatch", "custom-asc")
+        targets = 'ENDPOINTS="8.6.112.3 188.114.97.14"\nPORTS="2408 500 1701 4500"\n'
+        if mode in ("real", "cache", "timeout"):
+            targets = template
+        if mode == "alternate":
+            targets = 'ENDPOINTS=8.6.112.3\nPORTS="2408 500 1701 4500"\nFALLBACK_PORTS=854\n'
+        if mode == "fixed":
+            targets = 'ENDPOINTS="203.0.113.11:8443 203.0.113.12:51820"\nPORTS=443\n'
+        if mode == "hosts":
+            targets = 'ENDPOINTS="203.0.113.11 203.0.113.12"\nPORTS=500\nFALLBACK_PORTS=443\n'
+        if mode == "custom-asc":
+            targets = 'ENDPOINTS="203.0.113.12:51820"\n'
         (path / "test.conf").write_text(
-            "TUNNEL_INTERFACE=Wireguard3\nWAN_INTERFACE=eth3\nPEER_PUBLIC_KEY=warp=\nHEALTH_CHECK_INTERVAL=2\n"
+            targets + "TUNNEL_INTERFACE=Wireguard3\nWAN_INTERFACE=eth3\nPEER_PUBLIC_KEY=warp=\nHEALTH_CHECK_INTERVAL=2\n"
             f"AUTO_TUNE_ASC={'yes' if tune else 'no'}\nSAVE_ROUTER_CONFIG={'no' if mode=='no-save' else 'yes'}\n"
             + "".join(f"{key}={value}\n" for key, value in timers.items())
         )
         env = dict(os.environ, MODE=mode, OLD=original, NEW=other)
         proc = subprocess.Popen(["sh", "monitor", "./test.conf"], cwd=tmp, env=env)
         idle = mode in ("healthy", "disabled", "wan-down", "transient", "locked")
-        success = mode in ("real", "recover", "slow", "slow-up", "no-save", "cache", "alternate", "wg", "tune", "retune", "basic")
+        success = mode in ("real", "recover", "slow", "slow-up", "no-save", "cache", "alternate", "wg",
+                           "tune", "retune", "basic", "fixed", "hosts", "custom-asc")
         try:
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
@@ -232,7 +250,7 @@ exec /usr/bin/awk "$@"''')
             asc_time = timers.get("ASC_SEARCH_TIMEOUT", 300)
             interval = timers.get("ASC_PROFILE_TIMEOUT", 30)
             assert len(profiles) == (asc_time + interval - 1) // interval, log
-            for phase, limit in (("WARP endpoints", endpoint), ("ASC parameters", asc_time)):
+            for phase, limit in (("endpoints", endpoint), ("ASC parameters", asc_time)):
                 assert log.count(f"Searching {phase} (up to {limit}s)") == 1, log
                 assert log.count(f"Searching {phase}:") == (limit - 1) // 60, log
                 if limit > 60:
@@ -244,7 +262,7 @@ exec /usr/bin/awk "$@"''')
         if mode == "unsupported":
             assert "unsupported or missing ASC" in log
         if mode == "recover":
-            assert "Searching WARP endpoints:" not in log and "ASC parameters" not in log
+            assert "Searching endpoints:" not in log and "ASC parameters" not in log
         if mode in ("recover", "slow", "slow-up", "post-fail"):
             assert (path / "probes").read_text().splitlines() == ["1", "2"]
             checks = (path / "confirmations").read_text().splitlines()
@@ -271,10 +289,20 @@ exec /usr/bin/awk "$@"''')
                 assert len(profiles) == 2
                 assert actions.count(f"wg {original}") == 2
                 assert sum(s.startswith("wg ") for s in actions) == 6
-            if mode == "real":
+            probes = [s[3:] for s in actions if s.startswith("wg ")]
+            if mode == "fixed":
+                assert probes == ["203.0.113.11:8443", "203.0.113.12:51820"]
+            elif mode == "hosts":
+                assert probes == [f"203.0.113.{i}:{port}" for port in (500, 443) for i in (11, 12)]
+            elif mode == "custom-asc":
+                assert probes == ["203.0.113.12:51820"] * 2
+                assert f"set {original}" not in actions
+                assert profile.split()[3:11] == asc.split()[3:11] and profile.endswith(tail)
+            elif mode == "real":
                 assert final.endswith(":2408") and final != original
             elif mode == "cache":
-                assert final == "8.39.204.151:2408"
+                assert probes == ["8.39.204.151:2408"]
+                assert (run / "history").read_text().splitlines() == probes
             elif mode == "alternate":
                 assert final.endswith(":854")
                 assert [s.split(":")[-1] for s in actions if s.startswith("wg ")] == [
@@ -306,7 +334,7 @@ exec /usr/bin/awk "$@"''')
         print(mode, "PASS", flush=True)
 
 
-for case in ("hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
+for case in ("fixed", "hosts", "custom-asc", "hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
              "no-save", "cache", "wg", "alternate", "stale", "mismatch", "post-fail", "wan-loss",
              "reject", "asc-mismatch", "slow", "slow-up", "tune-fail",
              "rollback", "retry", "error", "stop", "unsupported", "basic", "tune", "retune", "stop-tune", "timeout"):
