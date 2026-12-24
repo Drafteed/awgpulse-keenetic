@@ -1,83 +1,60 @@
 # WARPSCOUT Keenetic
 
-WARPSCOUT Keenetic monitors existing Cloudflare WARP tunnels on KeeneticOS. If a tunnel stops responding while the WAN is online, the service tries alternative endpoints. If none work, it also tries new AmneziaWG parameters on compatible tunnels. It saves the first working combination and restores the original settings if recovery fails.
+An Entware watchdog for existing Cloudflare WARP tunnels on KeeneticOS. It uses `wg` and `ip` to test endpoints on the router's own WireGuard or AmneziaWG interface. It only switches addresses when the tunnel fails and the WAN is online. No scanner account is required.
 
 ## Installation
 
-You need Entware and a configured WireGuard or AmneziaWG tunnel for WARP. Supported Entware architectures are `mipsel-3.4`, `mips-3.4` and `aarch64-3.10`.
+Use a dedicated WARP interface with one peer and an endpoint. Entware needs `wireguard-tools` and `flock`, both installed by OPKG. The package is architecture independent. For [HTTPS support in OPKG](https://github.com/Entware/Entware/wiki/Using-HTTPS-with-opkg), install `wget-ssl` and `ca-certificates` if needed.
 
-1. If OPKG needs [HTTPS support](https://github.com/Entware/Entware/wiki/Using-HTTPS-with-opkg), install it first.
+```sh
+mkdir -p /opt/etc/opkg
+echo "src/gz warpscout-keenetic https://drafteed.github.io/warpscout-keenetic" > /opt/etc/opkg/warpscout-keenetic.conf
+opkg update
+opkg install warpscout-keenetic
+```
 
-   ```sh
-   opkg update
-   opkg install wget-ssl ca-certificates
-   ```
+Check the interface name, WARP peer and detected WAN. For example, Keenetic's `Wireguard0` corresponds to Linux `nwg0`.
 
-2. Add the repository and install the package. It includes [WARPSCOUT](https://github.com/vernette/warpscout) and replaces any existing `/opt/bin/warpscout`.
-
-   ```sh
-   mkdir -p /opt/etc/opkg
-   echo "src/gz warpscout-keenetic https://drafteed.github.io/warpscout-keenetic" > /opt/etc/opkg/warpscout-keenetic.conf
-   opkg update
-   opkg install warpscout-keenetic
-   ```
-
-3. Register the scanner account once for all tunnels. Your tunnel keys stay unchanged.
-
-   ```sh
-   warpscout-keenetic register
-   ```
-
-4. Check your tunnel details and edit the configuration in `vi`. Replace `Wireguard0` with your Keenetic interface name.
-
-   ```sh
-   ndmc -c "show interface Wireguard0"
-   warpscout-keenetic config
-   ```
-
-   Verify the detected `WAN` or fill it in if empty. Set `TUNNEL` to the Keenetic interface name and check that `PEER` matches the peer public key.
-
-5. Start the service and check its status. Entware starts it automatically on subsequent boots.
-
-   ```sh
-   warpscout-keenetic start
-   warpscout-keenetic status
-   ```
+```sh
+ndmc -c "show interface Wireguard0"
+wg show nwg0 endpoints
+warpscout-keenetic config
+warpscout-keenetic start
+warpscout-keenetic status
+```
 
 ## Configuration
 
-The default configuration is [`warp.conf`](files/opt/etc/warpscout/conf.d/warp.conf). Run `warpscout-keenetic restart` after editing it.
+Each tunnel has a separate [configuration file](files/opt/etc/warpscout/conf.d/warp.conf). Restart the service after editing.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `WAN` | Auto-detected or empty | Linux WAN interface used for scans |
-| `TUNNEL` | `Wireguard0` | Keenetic tunnel interface |
-| `PEER` | Standard WARP key | Peer public key |
-| `CHECK_INTERVAL` | `30` | Seconds between health checks |
-| `FAIL_THRESHOLD` | `3` | Consecutive failed checks before recovery |
-| `RECOVERY_DELAY` | `10` | Seconds to wait after restarting the tunnel |
-| `PING_TARGETS` | `1.1.1.1 9.9.9.9` | Tunnel ping targets. One reply is enough |
-| `WAN_PING_TARGETS` | `9.9.9.9 1.1.1.1` | WAN ping targets. One reply is enough |
-| `SCAN_INTERVAL` | `43200` | Seconds between scans (12 hours). Use `0` to disable periodic scans only |
-| `CACHE_SIZE` | `10` | Maximum endpoints cached per tunnel |
-| `SAVE_CONFIG` | `yes` | Save the router's running configuration after recovery |
-| `SCAN_ARGS` | `-p awg -n 1 -jt 2` | Space-separated WARPSCOUT scan options. Use `-p wg` for plain WireGuard |
+| `WAN` | Auto-detected or empty | Linux interface for WAN health checks |
+| `TUNNEL` | `Wireguard0` | Keenetic interface |
+| `PEER` | WARP public key | Only peer on the tunnel |
+| `CHECK_INTERVAL` | 30 | Seconds between health checks |
+| `FAIL_THRESHOLD` | 3 | Consecutive failures after the initial grace check |
+| `PING_TARGETS` | `1.1.1.1 9.9.9.9` | Tunnel targets. One reply is enough |
+| `WAN_PING_TARGETS` | `9.9.9.9 1.1.1.1` | WAN targets. One reply is enough |
+| `PROBE_TIMEOUT` | 1 | Seconds to wait for the first probe |
+| `CONFIRM_DELAY` | 1 | Seconds between confirmation checks |
+| `RECOVERY_DELAY` | 4 | Seconds to wait after applying settings via Keenetic |
+| `SAMPLES` | 5 | Random IPv4 addresses per WARP subnet (1–256) |
+| `CACHE_SIZE` | 10 | Successful endpoints to remember per interface until reboot |
+| `TUNE_ASC` | yes | Try new AmneziaWG parameters if endpoint recovery fails |
+| `SAVE_CONFIG` | yes | Save the router's entire running configuration after recovery |
 
-Set `SAVE_CONFIG=no` to skip automatic saves. The new endpoint and any changed AmneziaWG parameters still become permanent if you save the router's configuration later.
+### Recovery
 
-The monitor starts even if the configured WAN interface is still missing at boot. While no WAN target responds, it skips scans and recovery and resets the tunnel failure count. Choose targets that answer pings over your WAN.
+The monitor waits for the WAN at boot and resets the failure counter while the WAN is down. It serializes recovery across tunnels. Each trial briefly takes the Linux interface down, changes the peer endpoint with `wg set` and brings it up. A fresh handshake, the expected live address and successful tunnel pings are required.
 
-Scans time out after 5 minutes. After a failed scan or recovery, the monitor retries scanning after 1, 2, 4, 8 and then 15 minutes, on the next check. If restoring the original endpoint fails, it tries once more after 1 second.
+Recent successes come first. The monitor samples the 14 IPv4 pools from [WARPSCOUT 0.19.0](https://github.com/vernette/warpscout/tree/v0.19.0), including addresses ending in .0 and .255. It checks the four primary ports on up to 12 addresses and falls back to 50 alternate ports. The first confirmed combination wins. Trials run sequentially on one interface, so a five-minute search may end before all combinations are tested.
 
-### Automatic AmneziaWG recovery
+If that fails, compatible single-peer WARP tunnels get a further five minutes for ASC trials. Each attempt picks `Jc` from 4–6, `Jmin` from 10–50 and `Jmax` from `Jmin + 20` to `Jmin + 100`. The monitor tries the original endpoint, history and one random address per subnet. It uses the first confirmed success, matching the previous service's 1% search threshold on 14 addresses.
 
-With the default `-p awg`, the monitor automatically reads `Jc`, `Jmin`, `Jmax` and `I1` from compatible WARP tunnels on KeeneticOS 5.1 or later. Remove manual junk and I1 flags from `SCAN_ARGS` before upgrading. The monitor rejects configurations that specify them.
+I1 profiles are chosen randomly from DNS, SIP, STUN and QUIC. The first three are generated locally. [QUIC templates](files/opt/share/warpscout-keenetic/quic.txt) were generated with WARPSCOUT's `genQUICI1` for its four default hosts, four per host. AmneziaWG fills the random fields at send time. QUIC headers come from this fixed set. Existing I2–I5 and KeeneticOS 5.2 timing and padding fields are preserved. Plain WireGuard and unsupported ASC layouts use endpoint recovery only.
 
-The monitor tries the cached endpoints first. If none work or the scan returns no usable endpoints, it runs `find-junk` with a random I1 profile while the tunnel is down and WAN is online. A 1% search threshold lets it try the first promising set. A separate scan with those exact parameters checks for zero packet loss. Each command has a 5-minute timeout.
-
-Only then does the monitor try the new settings on the router, including the original endpoint if it passed the scan. It verifies connectivity twice and checks the endpoint and ASC settings before saving. `SAVE_CONFIG=no` keeps changes in the running configuration only. On failure or service stop during a trial, it restores the original endpoint and full ASC line.
-
-ASC applies to the whole interface. Tuning requires one peer, existing ASC settings, standard WARP headers (`1 2 3 4`), zero S values and no header protection key. The monitor preserves I2–I5 and the optional KeeneticOS 5.2 timing and padding settings. Unsupported layouts retain endpoint-only recovery.
+Direct `wg` changes do not update Keenetic's running configuration. The monitor applies the winner via `ndmc`, checks connectivity again and verifies the configured and live endpoints before saving. With `SAVE_CONFIG=no` changes stay in the running configuration until saved manually or rebooted. Failed or interrupted trials restore the original settings. Recovery retries after 1, 2, 4, 8 and then 15 minutes.
 
 ### Multiple tunnels
 
@@ -108,7 +85,7 @@ To stop monitoring a tunnel, rename its file to end in `.disabled` and restart t
 
 ### Update
 
-An upgrade stops the service and keeps your account and settings.
+An upgrade stops the service. When moving from a scanner-based release, replace the old scan settings with the current configuration above.
 
 ```sh
 opkg update
@@ -125,11 +102,11 @@ rm -f /opt/etc/opkg/warpscout-keenetic.conf
 
 ## Building
 
-Run `./build.sh` on Linux with curl, GNU tar, gzip and coreutils installed. The script writes the packages, OPKG index and checksums to `dist/`.
+Run `./build.sh` on Linux with GNU tar, gzip and coreutils installed. The script writes the packages, OPKG index and checksums to `dist/`.
 
 Release builds use the Git tag without the leading `v` (for example, `v1.2.3` or `v1.2.3-rc.1`). Local and manual builds default to `0.0.0-dev`. To override it, run `VERSION=1.2.3 ./build.sh` or set the `version` input in GitHub Actions.
 
 ## License
 
 WARPSCOUT Keenetic is licensed under the [MIT License](LICENSE).
-The bundled [WARPSCOUT](https://github.com/vernette/warpscout) by vernette has its own [MIT License](packaging/WARPSCOUT-LICENSE).
+The address pools, port lists and ASC generators are adapted from [WARPSCOUT](https://github.com/vernette/warpscout) under its [MIT License](packaging/WARPSCOUT-LICENSE).

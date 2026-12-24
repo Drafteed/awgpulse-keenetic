@@ -10,7 +10,7 @@ root = Path(__file__).resolve().parents[1]
 dist = root / "dist"
 version = os.environ.get("VERSION") or "0.0.0-dev"
 name = "warpscout-keenetic"
-architectures = {"mipsel-3.4", "mips-3.4", "aarch64-3.10"}
+architectures = {"all"}
 
 def fields(stanza):
     return dict(line.split(": ", 1) for line in stanza.splitlines() if ": " in line and not line.startswith(" "))
@@ -31,6 +31,13 @@ for package in packages:
     assert len(data) == int(package["Size"])
     assert hashlib.sha256(data).hexdigest() == package["SHA256sum"]
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        assert package["Depends"] == "wireguard-tools, flock"
+        payload = archive.extractfile("./data.tar.gz").read()
+        with tarfile.open(fileobj=io.BytesIO(payload)) as files:
+            assert "./opt/bin/warpscout" not in files.getnames()
+            assert files.getmember(f"./opt/bin/{name}").mode == 0o755
+            for asset in ("generate.awk", "quic.txt", "WARPSCOUT-LICENSE"):
+                assert files.getmember(f"./opt/share/{name}/{asset}").size
         control_data = archive.extractfile("./control.tar.gz").read()
         with tarfile.open(fileobj=io.BytesIO(control_data)) as control:
             metadata = fields(control.extractfile("./control").read().decode())

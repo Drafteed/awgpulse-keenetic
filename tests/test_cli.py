@@ -85,32 +85,25 @@ EOF
     print("System log filtering PASS", flush=True)
 
     mock("ip", 'case "$*" in "link show dev eth3"|"link show dev eth2.4"|"link show dev ppp0") exit 0;; *) exit 1;; esac')
-    mock("warpscout", "exit 0")
+    mock("wg", "exit 0")
+    mock("ping", "exit 0")
     mock("ndmc", f'case "$2" in "show interface Wireguard3") echo "id: Wireguard3"; echo "public-key: {peer}";; *) exit 1;; esac')
-    account = path / "etc/warpscout/account.json"
     valid_config = template.replace("WAN=''", "WAN=eth3").replace("Wireguard0", "Wireguard3")
 
-    def validate(conf_text, account_text, expected):
+    def validate(conf_text, expected):
         config.write_text(conf_text)
-        if account_text is None:
-            account.unlink(missing_ok=True)
-        else:
-            account.write_text(account_text)
         result = subprocess.run([str(wrapper), "--validate", str(config)], env=env, capture_output=True)
         assert (result.returncode == 0) == expected, result.stderr.decode()
         assert result.stdout == (b"Wireguard3\n" if expected else b"")
 
-    validate(valid_config, '{"account":"test"}', True)
-    validate(valid_config, None, False)
-    validate(valid_config, "invalid-json", False)
-    validate(valid_config.replace("WAN=eth3", "WAN=ppp9"), '{"account":"test"}', True)
-    validate(valid_config.replace("WAN=eth3", "WAN="), '{"account":"test"}', False)
-    validate(valid_config + '\nWAN_PING_TARGETS=""', '{"account":"test"}', False)
-    validate(valid_config + '\nSCAN_ARGS="-p wg"', '{"account":"test"}', True)
-    for args in ("-p", "-p awg -gen-i1 random", "-p awg -jc 4", "--proto=awg --jmin=5"):
-        validate(valid_config + f'\nSCAN_ARGS="{args}"', '{"account":"test"}', False)
-    validate(valid_config.replace(peer, "wrong-key"), '{"account":"test"}', False)
-    validate(valid_config.replace("Wireguard3", "Wireguard9"), '{"account":"test"}', False)
+    validate(valid_config, True)
+    validate(valid_config.replace("WAN=eth3", "WAN=ppp9"), True)
+    validate(valid_config.replace("WAN=eth3", "WAN="), False)
+    validate(valid_config.replace(peer, "wrong-key"), False)
+    validate(valid_config.replace("Wireguard3", "Wireguard9"), False)
+    for option in ('WAN_PING_TARGETS=""', "SAMPLES=0", "SAMPLES=257", "TUNE_ASC=x",
+                   "SAVE_CONFIG=1", "PROBE_TIMEOUT=0", "CONFIRM_DELAY=-1", "CACHE_SIZE=no"):
+        validate(valid_config + "\n" + option, False)
     assert not (path / "run").exists()
     print("preflight validation PASS", flush=True)
 

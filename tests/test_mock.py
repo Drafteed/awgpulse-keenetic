@@ -1,135 +1,212 @@
-import os, pathlib, tempfile, subprocess, time, json
-root=pathlib.Path(__file__).resolve().parents[1]
-src=(root/'files/opt/bin/warpscout-keenetic').read_text()
-cfg=(root/'files/opt/etc/warpscout/conf.d/warp.conf').read_text().replace('TUNNEL=Wireguard0','TUNNEL=Wireguard3').replace("WAN=''", 'WAN=eth3').replace("PEER='bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo='", "PEER='test-peer-public-key='")
-peer='test-peer-public-key='
-for mode in ('healthy','recover','rollback','mismatch','disabled','wan-down','warm-start','startup-transient','late-recovery','tunnel-restart','flapping','no-periodic','no-save','lock-scan','lock-recover','periodic','no-periodic-warm',
-             'wan-late','retry-restore','scan-timeout','scan-backoff','stop-recovery','stop-scan'):
-    with tempfile.TemporaryDirectory() as d:
-        r=pathlib.Path(d); b=r/'bin'; b.mkdir(); e=r/'etc/warpscout'; e.mkdir(parents=True)
-        (e/'account.json').write_text('{}')
-        config=cfg.replace('CHECK_INTERVAL=30','CHECK_INTERVAL=1')
-        if mode=='wan-late': config+='\nWAN_PING_TARGETS=192.0.2.1\n'
-        if mode in ('no-periodic','no-periodic-warm'): config=config.replace('SCAN_INTERVAL=43200','SCAN_INTERVAL=0')
-        if mode in ('periodic','scan-backoff'): config=config.replace('SCAN_INTERVAL=43200','SCAN_INTERVAL=1')
-        if mode=='no-save': config=config.replace('SAVE_CONFIG=yes','SAVE_CONFIG=no').replace('RECOVERY_DELAY=10','RECOVERY_DELAY=7').replace('FAIL_THRESHOLD=3','FAIL_THRESHOLD=2')
-        (e/'keenetic.conf').write_text(config)
-        (r/'endpoint').write_text('188.114.97.14:2408')
-        (r/'mode').write_text(mode)
-        (r/'commands').write_text('')
-        (r/'ping-count').write_text('0')
-        (r/'status-count').write_text('0')
-        if mode in ('warm-start','startup-transient','late-recovery','tunnel-restart','periodic','no-periodic-warm'):
-            (r/'run/Wireguard3').mkdir(parents=True)
-            (r/'run/Wireguard3/cache-key').write_text('eth3 '+peer+' -p awg -n 1 -jt 2 10\n')
-            (r/'run/Wireguard3/endpoints').write_text('8.6.112.3:2408\n')
-            (r/'run/Wireguard3/last-scan').write_text(str(int(float(pathlib.Path('/proc/uptime').read_text().split()[0])) - (2 if mode in ('periodic','no-periodic-warm') else 0)))
-        prog=r/'daemon'
-        prog.write_text(src.replace('/opt',d).replace('/tmp/warpscout-keenetic',d+'/run').replace('/bin/ndmc',str(b/'ndmc')))
-        def mock(name,content):
-            p=b/name; p.write_text('#!/bin/sh\n'+content); p.chmod(0o755)
-        mock('ndmc',f'''
-case "$2" in
- "show interface Wireguard3")
-   if [ "$(cat "{r}/mode")" = disabled ]; then echo "state: down"; else echo "state: up"; fi
-   printf 'public-key: {peer}\\nenabled: yes\\n'
-   n=$(cat "{r}/status-count"); n=$((n+1)); echo "$n" > "{r}/status-count"
-   if [ "$(cat "{r}/mode")" = flapping ]; then echo "uptime: $((200-n))"; elif [ "$(cat "{r}/mode")" = tunnel-restart ] && [ "$n" -gt 2 ]; then echo "uptime: $((n-2))"; else echo "uptime: $((100+n))"; fi
-   ep=$(cat "{r}/endpoint")
-   [ "$(cat "{r}/mode")" != mismatch ] || ep=188.114.97.14:2408
-   printf 'remote-port: %s\\nremote-endpoint-address: %s\\n' "${{ep##*:}}" "${{ep%:*}}";;
- "show running-config")
-   printf 'interface Wireguard3\\n    wireguard peer {peer}\\n        endpoint %s\\n' "$(cat "{r}/endpoint")";;
- "interface Wireguard3 wireguard peer {peer} endpoint "*)
-   if [ "{mode}" = retry-restore ] && [ "${{2##* }}" = 188.114.97.14:2408 ] && [ ! -f "{r}/retried" ]; then
-       touch "{r}/retried"; exit 1
-   fi
-   echo "${{2##* }}" > "{r}/endpoint"; echo "set ${{2##* }}" >> "{r}/commands"; rm -f "{r}/restarted";;
- "interface Wireguard3 down") echo "down" >> "{r}/commands"; touch "{r}/down";;
- "interface Wireguard3 up") echo "up" >> "{r}/commands"; [ ! -f "{r}/down" ] || touch "{r}/restarted"; rm -f "{r}/down";;
+"""Run the real monitor with independent kernel and Keenetic state."""
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
 
- "system configuration save") echo "save" >> "{r}/commands";;
- *) exit 1;;
+root = Path(__file__).resolve().parents[1]
+src = (root / "files/opt/bin/warpscout-keenetic").read_text()
+original = "188.114.97.14:2408"
+other = "8.6.112.3:2408"
+tail = ' "<r 32>" "<rd 8>" "<rc 12>" "<t><r 8>" "" 0 32 110 130 4 6 170 190 8 12 18 22 0 0'
+baseline = '6 10 50 0 0 1 2 3 4 0 0 "<b 0xcafe>"' + tail
+
+ndmc = r'''
+case "$2" in
+    "show interface Wireguard3")
+        echo "public-key: warp="
+        echo "enabled: yes"
+        if [ "$MODE" = disabled ]; then echo "state: down"; else echo "state: up"; fi
+        echo "remote-endpoint-address: 188.114.97.14"
+        echo "remote-port: 2408"
+        echo tick >> ticks;;
+    "show running-config")
+        echo "interface Wireguard3"
+        [ ! -s asc ] || echo "  wireguard asc $(cat asc)"
+        echo "  wireguard peer warp="
+        echo "    endpoint $(cat config)"
+        [ "$MODE" != multiple ] || echo "  wireguard peer extra=";;
+    "interface Wireguard3 down") echo down >> actions;;
+    "interface Wireguard3 up")
+        echo up >> actions
+        sed 's/warp.example/188.114.97.14/' config > live;;
+    "interface Wireguard3 wireguard peer warp= endpoint "*)
+        value=${2##* }
+        if [ "$MODE" = retry ] && [ "$value" = "$OLD" ] && [ ! -e retried ]; then
+            touch retried; exit 1
+        fi
+        echo "set $value" >> actions
+        echo "$value" > config;;
+    "interface Wireguard3 wireguard asc "*)
+        echo asc >> actions
+        echo "${2#* asc }" > asc;;
+    "system configuration save") echo save >> actions;;
+    *) exit 1;;
 esac
-''')
-        mock('ping',f'''
+'''
+
+wg = r'''
+case "$*" in
+    "show nwg3 peers") echo warp=;;
+    "show nwg3 endpoints")
+        if [ "$MODE" = mismatch ] && [ "$(cat config)" = "$NEW" ]; then
+            echo "warp= $OLD"
+        else echo "warp= $(cat live)"; fi;;
+    "show nwg3 latest-handshakes")
+        case "$MODE" in
+            stale) echo "warp= 1";;
+            alternate) case $(cat live) in *:854) echo "warp= 123";; *) echo "warp= 0";; esac;;
+            *) echo "warp= 123";;
+        esac;;
+    "set nwg3 peer warp= endpoint "*)
+        echo "wg $6" >> actions
+        [ "$MODE" != error ] || exit 1
+        echo "$6" > live;;
+    *) exit 1;;
+esac
+'''
+
+ping = r'''
 if [ "$2" = eth3 ]; then
-    if [ "{mode}" = wan-late ]; then [ "$7" = 192.0.2.1 ] && [ "$(cat "{r}/status-count")" -ge 5 ]; exit $?; fi
-    [ "{mode}" != wan-down ]; exit $?
+    [ "$MODE" != wan-down ] && { [ "$MODE" != wan-loss ] || [ ! -s actions ]; }
+    exit $?
 fi
-n=$(cat "{r}/ping-count"); n=$((n+1)); echo "$n" > "{r}/ping-count"
-case "$(cat "{r}/mode")" in
- healthy|warm-start|no-periodic|lock-scan|periodic|no-periodic-warm|scan-*) exit 0;;
- startup-transient) [ "$n" -gt 6 ]; exit $?;;
- late-recovery) [ "$n" -gt 8 ]; exit $?;;
- tunnel-restart) [ "$n" -le 2 ] || [ "$n" -gt 8 ]; exit $?;;
- recover|mismatch|flapping|no-save|lock-recover|wan-late) [ "$(cat "{r}/endpoint")" = 8.6.112.3:2408 ] && [ -f "{r}/restarted" ]; exit $?;;
- *) exit 1;;
+[ "$2" = nwg3 ] || exit 1
+case "$MODE" in
+    healthy) exit 0;;
+    real) grep -q ':2408$' live && ! grep -Fxq "$OLD" live;;
+    transient) [ "$(wc -l <ticks)" -gt 3 ];;
+    rollback|retry|unsupported|wan-loss|hostname) exit 1;;
+    retune) [ "$(grep -cx asc actions)" -ge 2 ];;
+    tune|stop-tune|basic) ! cmp -s asc oldasc;;
+    alternate) [ "$(cat live)" = "8.6.112.3:854" ];;
+    cache) [ "$(cat live)" = "8.39.204.151:2408" ];;
+    post-fail) [ "$(cat live)" = "$NEW" ] && [ "$(cat config)" = "$OLD" ];;
+    *) [ "$(cat live)" = "$NEW" ];;
 esac
-''')
-        scan=f'echo scan >> "{r}/scans"\n'
-        if mode=='scan-backoff':
-            mock('cut',f'echo $(( $(cat "{r}/status-count") * 1000 ))')
-            scan+=f'[ "$(wc -l < "{r}/scans")" -eq 7 ] || exit 1\n'
-        mock('warpscout', scan+"echo '"+json.dumps({'working':[{'endpoint':'8.6.112.3:2408','measured':True,'torn':False,'loss_pct':0},{'endpoint':'8.6.112.5:2408','measured':True,'torn':False,'loss_pct':1}]})+"'")
-        if mode in ('scan-timeout','stop-scan'):
-            mock('warpscout',f'echo $$ > "{r}/scanner"; trap "" TERM; exec /bin/sleep 30')
-        mock('logger',f'echo "$*" >> "{r}/log"')
-        mock('sleep',f'''echo "$1" >> "{r}/sleeps"
-case "{mode}:$1" in
-    scan-timeout:300) exec /bin/sleep 0.2;;
-    *:300|stop-recovery:10|stop-scan:1) exec /bin/sleep 30;;
+'''
+
+def check(mode):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        bins = path / "bin"
+        bins.mkdir()
+        (path / "share").symlink_to(root / "files/opt/share")
+        run = path / "run/Wireguard3"
+        run.mkdir(parents=True)
+        for file in ("config", "live"):
+            (path / file).write_text(original + "\n")
+        if mode == "hostname":
+            (path / "config").write_text("warp.example:2408\n")
+        asc = baseline
+        if mode == "basic":
+            asc = "6 10 50 0 0 1 2 3 4"
+        if mode == "unsupported":
+            asc = "6 10 50 1 2 3 4 5 6"
+        if mode == "wg":
+            asc = ""
+        for file in ("asc", "oldasc"):
+            (path / file).write_text(asc)
+        for file in ("log", "actions", "ticks"):
+            (path / file).touch()
+        if mode == "cache":
+            (run / "history").write_text("8.39.204.151:2408\n")
+        if mode == "locked":
+            lock = (run.parent / "recovery.lock").open("w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+        def mock(name, code):
+            file = bins / name
+            file.write_text("#!/bin/sh\n" + code)
+            file.chmod(0o755)
+
+        mock("ndmc", ndmc)
+        mock("wg", wg)
+        mock("ping", ping)
+        mock("date", "echo 123")
+        mock("ip", 'echo "$*" >> actions')
+        mock("logger", 'echo "$*" >> log')
+        mock("sleep", '''
+case "$MODE:$1" in
+    stop:1|stop-tune:1) touch waiting; exec /bin/sleep 30;;
 esac
-exec /bin/sleep 0.05''')
-        lock=None
-        if mode in ('lock-scan','lock-recover'):
-            import fcntl
-            (r/'run').mkdir(exist_ok=True)
-            lock=open(r/'run'/('scan.lock' if mode=='lock-scan' else 'recovery.lock'),'w')
-            fcntl.flock(lock,fcntl.LOCK_EX)
-        proc=subprocess.Popen(['sh',str(prog),str(e/'keenetic.conf')],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+exec /bin/sleep 0.02''')
+        mock("awk", '''
+case "$*" in
+    *count=*) if [ "$MODE" != real ]; then echo 8.6.112.3; exit; fi;;
+esac
+exec /usr/bin/awk "$@"''')
+        monitor = src.replace("/opt", tmp).replace("/tmp/warpscout-keenetic", tmp + "/run")
+        monitor = monitor.replace("/bin/ndmc", str(bins / "ndmc"))
+        (path / "monitor").write_text(monitor)
+        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported")
+        (path / "test.conf").write_text(
+            "TUNNEL=Wireguard3\nWAN=eth3\nPEER=warp=\nCHECK_INTERVAL=2\n"
+            f"TUNE_ASC={'yes' if tune else 'no'}\nSAVE_CONFIG={'no' if mode=='no-save' else 'yes'}\n"
+        )
+        env = dict(os.environ, MODE=mode, OLD=original, NEW=other)
+        proc = subprocess.Popen(["sh", "monitor", "./test.conf"], cwd=tmp, env=env)
+        idle = mode in ("healthy", "disabled", "wan-down", "transient", "locked")
+        success = mode in ("real", "recover", "no-save", "cache", "alternate", "wg", "tune", "retune", "basic")
         try:
-            target = 3 if mode=='no-save' else 4 if mode in ('recover','flapping','wan-late') else 6 if mode in ('rollback','mismatch','retry-restore') else 0
-            deadline=time.monotonic()+6
-            while time.monotonic()<deadline:
-                if mode=='stop-recovery' and (r/'restarted').exists(): break
-                if mode=='stop-scan' and (r/'scanner').exists(): break
-                if mode=='scan-backoff':
-                    if (r/'log').exists() and (r/'log').read_text().count('retry in')>=7: break
-                    time.sleep(0.05)
-                    continue
-                if target:
-                    if len((r/'commands').read_text().splitlines()) >= target: break
-                elif int((r/'status-count').read_text() or 0) >= 10:
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                log = (path / "log").read_text()
+                if idle and len((path / "ticks").read_text().splitlines()) >= 8:
                     break
-                time.sleep(0.05)
-            time.sleep(0.15)
-            if mode.startswith('stop-'):
-                proc.terminate()
-                proc.wait(timeout=2)
-            commands=(r/'commands').read_text().splitlines()
-            result=(r/'endpoint').read_text().strip()
-            if mode in ('recover','flapping','wan-late'): assert commands==['set 8.6.112.3:2408','down','up','save'] and result=='8.6.112.3:2408', (mode,commands,result)
-            elif mode=='no-save': assert commands==['set 8.6.112.3:2408','down','up'] and result=='8.6.112.3:2408'
-            elif mode in ('rollback','mismatch','retry-restore','stop-recovery'): assert commands==['set 8.6.112.3:2408','down','up','set 188.114.97.14:2408','down','up'] and result=='188.114.97.14:2408', (mode,commands,result)
-            else: assert not commands, (mode,commands)
-            if mode=='retry-restore': assert (r/'retried').exists()
-            if mode=='wan-down': assert not (r/'scans').exists()
-            if mode=='wan-late': assert (r/'log').read_text().count('Health check failed')==3
-            if mode=='scan-timeout': assert 'Scan timed out' in (r/'log').read_text() and 'retry in 60' in (r/'log').read_text()
-            if mode in ('stop-scan','scan-timeout'):
-                assert not pathlib.Path('/proc', (r/'scanner').read_text().strip()).exists()
-            if mode=='scan-backoff':
-                delays=[int(line.split()[-2]) for line in (r/'log').read_text().splitlines() if 'retry in' in line]
-                assert delays[:7]==[60,120,240,480,900,900,60], delays
-            if mode in ('warm-start','startup-transient','late-recovery','tunnel-restart','lock-scan','no-periodic-warm'): assert not (r/'scans').exists(), (mode, 'unexpected scan')
-            if mode in ('healthy','recover','rollback','mismatch','warm-start','startup-transient','late-recovery','tunnel-restart','flapping'): assert (r/'run/Wireguard3/endpoints').read_text().strip()=='8.6.112.3:2408'
-            if mode in ('recover','rollback','mismatch','flapping'): assert '10' in (r/'sleeps').read_text().splitlines()
-            if mode=='periodic': assert (r/'scans').exists()
-            if mode=='no-periodic': assert (r/'scans').read_text().splitlines()==['scan']
-            if mode=='no-save': assert '7' in (r/'sleeps').read_text().splitlines()
-            print(mode, 'PASS', commands, flush=True)
+                if "Recovered " in log or "retry in" in log or (path / "waiting").exists():
+                    break
+                assert proc.poll() is None, (mode, log)
+                time.sleep(0.01)
+            else:
+                raise AssertionError((mode, log))
         finally:
-            proc.terminate(); _, err=proc.communicate(timeout=3)
-            if lock: lock.close()
-            if err: print(err.decode())
+            proc.terminate()
+            proc.wait(timeout=3)
+            if mode == "locked":
+                lock.close()
+        actions = (path / "actions").read_text().splitlines()
+        final = (path / "config").read_text().strip()
+        profile = (path / "asc").read_text().strip()
+        assert final.replace("warp.example", "188.114.97.14") == (path / "live").read_text().strip(), (mode, actions)
+        if idle or mode == "multiple":
+            assert not actions, (mode, actions)
+        elif success:
+            assert ("save" in actions) == (mode != "no-save"), (mode, actions, log)
+            assert final == (run / "history").read_text().splitlines()[0]
+            assert actions[0] == "link set dev nwg3 down" and actions[2] == "link set dev nwg3 up"
+            assert actions[1].startswith("wg ")
+            if mode == "retune":
+                assert actions.count("asc") == 2
+            if mode == "real":
+                assert final.endswith(":2408") and final != original
+            elif mode == "cache":
+                assert final == "8.39.204.151:2408"
+            elif mode == "alternate":
+                assert final.endswith(":854")
+                assert [s.split(":")[-1] for s in actions if s.startswith("wg ")] == [
+                    "2408", "500", "1701", "4500", "854"]
+            elif tune:
+                assert final == original and profile != asc
+                assert profile.endswith(tail if mode != "basic" else ' "" "" "" ""')
+            else:
+                assert final == other and profile == asc
+        else:
+            expected = "warp.example:2408" if mode == "hostname" else original
+            assert actions and final == expected and profile == asc, (mode, actions)
+            assert "save" not in actions and not (run / "history").exists()
+            if mode == "retry":
+                assert (path / "retried").exists()
+            if mode == "unsupported":
+                assert "asc" not in actions
+            if mode.startswith("stop"):
+                assert (path / "waiting").exists()
+        print(mode, "PASS", flush=True)
+
+
+for case in ("hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
+             "no-save", "cache", "wg", "alternate", "stale", "mismatch", "post-fail", "wan-loss",
+             "rollback", "retry", "error", "stop", "unsupported", "basic", "tune", "retune", "stop-tune"):
+    check(case)

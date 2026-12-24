@@ -37,7 +37,6 @@ jobs:
       - run: python3 tests/test_mock.py
       - run: python3 tests/test_awg.py
       - run: python3 tests/test_service.py
-      - run: python3 tests/test_register.py
       - run: python3 tests/test_cli.py
       - run: ./build.sh
       - run: python3 tests/test_feed.py
