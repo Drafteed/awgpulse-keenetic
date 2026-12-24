@@ -6,6 +6,7 @@ umask 077
 DATA=/opt/share/awgpulse
 CONF_DIR=/opt/etc/awgpulse/conf.d
 validate=no
+manual=
 
 ndm() { LD_LIBRARY_PATH= /bin/ndmc -c "$1"; }
 
@@ -33,16 +34,20 @@ case "$1" in
         '
         exit $?
         ;;
-    config)
+    config|force-ip|force-asc)
+        [ "$#" -le 2 ] || { echo "Usage: awgpulse $1 [file]" >&2; exit 1; }
         file=${2:-warp.conf}
         file=${file#"$CONF_DIR/"}
         case "$file" in ''|.|..|*/*|*[!a-zA-Z0-9._-]*) echo "Invalid config filename" >&2; exit 1;; esac
         case "$file" in *.conf) ;; *) file=$file.conf;; esac
-        exec vi "$CONF_DIR/$file"
+        [ "$1" != config ] || exec vi "$CONF_DIR/$file"
+        manual=$1
+        set -- "$CONF_DIR/$file"
         ;;
     --validate) validate=yes; shift;;
     ''|-h|--help)
-        echo "Usage: awgpulse {config [file]|start|stop|restart|status|check|logs}"
+        echo "Usage: awgpulse {config|force-ip|force-asc} [file]"
+        echo "       awgpulse {start|stop|restart|status|check|logs}"
         exit 0
         ;;
 esac
@@ -69,12 +74,15 @@ SAVE_ROUTER_CONFIG=yes
 
 NAME=${CONF##*/}
 NAME=${NAME%.conf}
-log() { logger -t awgpulse "[$NAME/${TUNNEL_INTERFACE:-?}] $*"; }
-die() { echo "$NAME: $*" >&2; log "$*"; exit 1; }
+log() {
+    [ -z "$manual" ] || echo "[$NAME/$TUNNEL_INTERFACE] $*" >&2
+    logger -t awgpulse "[$NAME/${TUNNEL_INTERFACE:-?}] $*"
+}
+die() { [ -n "$manual" ] || echo "$NAME: $*" >&2; log "$*"; exit 1; }
 
 endpoints() {
     awk -v endpoints="$ENDPOINTS" -v ports="$PORTS" -v fallback="$FALLBACK_PORTS" \
-        -v action="$1" -f "$DATA/endpoints.awk"
+        -v action="$1" -v exclude="$exclude" -f "$DATA/endpoints.awk"
 }
 
 [ -r "$CONF" ] && . "$CONF" || die "Cannot load configuration"
@@ -109,13 +117,9 @@ DEVICE=nwg$INDEX
 RUN=$BASE/$TUNNEL_INTERFACE
 CACHE=$RUN/history
 mkdir -p "$RUN" || exit 1
-exec 7>"$RUN/monitor.lock"
-flock -n 7 || die "Tunnel already monitored"
-
-history=
-if [ -s "$CACHE" ]; then
-    history=$(endpoints filter < "$CACHE") || die "Cannot filter endpoint cache"
-    printf '%s\n' "$history" > "$CACHE"
+if [ -z "$manual" ]; then
+    exec 7>"$RUN/monitor.lock"
+    flock -n 7 || die "Tunnel already monitored"
 fi
 
 now() { cut -d. -f1 /proc/uptime; }
@@ -146,8 +150,13 @@ pause() {
 wait_for() {
     checked=$(now)
     expires=$((checked + POST_APPLY_TIMEOUT))
+    check=$1
+    shift
+    for limit do
+        [ "$expires" -le "$limit" ] || expires=$limit
+    done
     while [ "$checked" -lt "$expires" ]; do
-        "$@" && return 0
+        "$check" && return 0
         [ "$(now)" != "$checked" ] || pause 1
         checked=$(now)
     done
@@ -199,7 +208,8 @@ new_asc() {
             if (NF>9 && $0 !~ / [0-9]+ [0-9]+ I I I I I( I( [0-9]+)+ [01] [01])?$/) exit 1
             print $4,$5,$6,$7,$8,$9,(NF==9 ? "0 0" : $10 " " $11)
         }') || { log "Skipping ASC tuning: unsupported or missing ASC"; return 1; }
-    prefix=$(awk -v previous="$i1" -v headers="$headers" -f "$DATA/generate.awk" "$DATA/quic.txt" "$DATA/quic-ozon.txt") || {
+    prefix=$(awk -v previous="$i1" -v headers="$headers" -f "$DATA/generate.awk" \
+        "$DATA/quic.txt" "$DATA/quic-full-1.txt" "$DATA/quic-full-2.txt") || {
         log "ASC generation failed"
         return 1
     }
@@ -216,7 +226,7 @@ apply() {
     if [ -n "$2" ]; then
         ndm "interface $TUNNEL_INTERFACE wireguard asc $2" >/dev/null || { log "ndmc failed to set ASC"; result=1; }
     fi
-    ndm "interface $TUNNEL_INTERFACE wireguard peer $PEER_PUBLIC_KEY endpoint $1" >/dev/null || {
+    [ "$manual" = force-asc ] || ndm "interface $TUNNEL_INTERFACE wireguard peer $PEER_PUBLIC_KEY endpoint $1" >/dev/null || {
         log "ndmc failed to set endpoint $1"
         result=1
     }
@@ -236,7 +246,7 @@ restored_endpoint() {
 }
 
 restore() {
-    [ -n "$original" ] || return 0
+    [ -n "$original" ] && [ "$changed" = yes ] || return 0
     log "Restoring $original"
     for attempt in 1 2; do
         if apply "$original" "$restore_asc" &&
@@ -278,12 +288,14 @@ ready() {
 # A successful wg set changes only the kernel. ndmc still shows the old address.
 # Return 1 to try the next address or 2 to abort recovery.
 try_endpoint() {
+    [ "${1%:*}" != "$exclude" ] || return 1
     case " $tried " in *" $1 "*) return 1;; esac
     candidate=$1
     asc_endpoint=${asc_endpoint:-$candidate}
     ready || return 2
     attempts=$((attempts + 1))
     started=$(date +%s) || { log "Cannot read system time"; return 2; }
+    changed=yes
     ip link set dev "$DEVICE" down || { log "Cannot bring $DEVICE down"; return 2; }
     if ! wg set "$DEVICE" peer "$PEER_PUBLIC_KEY" endpoint "$1"; then
         log "Cannot set $1 on $DEVICE"
@@ -344,8 +356,22 @@ verify_config() {
 confirm() {
     enabled || { reason="Tunnel or peer unavailable"; return 1; }
     healthy "$expires" || { reason="No ping reply on $DEVICE"; return 1; }
+    if [ "$manual" = force-asc ]; then
+        [ "$(live latest-handshakes)" -ge "$started" ] 2>/dev/null || { reason="No fresh handshake"; return 1; }
+    fi
     actual=$(live endpoints)
     [ "$actual" = "$candidate" ] || { reason="Live endpoint ${actual:-missing}, expected $candidate"; return 1; }
+}
+
+save_result() {
+    original=
+    if [ "$SAVE_ROUTER_CONFIG" = no ]; then
+        log "$1 (not saved)"
+    elif ndm "system configuration save" >/dev/null; then
+        log "$1 (saved)"
+    else
+        log "$1, but configuration save failed"
+    fi
 }
 
 commit_endpoint() {
@@ -355,21 +381,27 @@ commit_endpoint() {
     wait_for confirm || { log "$reason after applying $candidate (timeout ${POST_APPLY_TIMEOUT}s)"; return 1; }
     verify_config "$candidate" || return 1
 
-    original=
     history=$(printf '%s\n' "$candidate" $history | awk -v n="$ENDPOINT_CACHE_SIZE" '!seen[$0]++ && ++i<=n')
     printf '%s\n' "$history" > "$CACHE"
-    if [ "$SAVE_ROUTER_CONFIG" = no ]; then
-        log "Recovered $candidate (not saved)"
-    elif ndm "system configuration save" >/dev/null; then
-        log "Recovered and saved $candidate"
+    if [ "$manual" = force-ip ]; then
+        save_result "Changed endpoint to $candidate"
     else
-        log "Recovered $candidate, but configuration save failed"
+        save_result "Recovered $candidate"
     fi
 }
 
 trial() {
     profile=$baseline
     current=$original
+    if [ "$manual" = force-asc ]; then
+        asc_endpoint=$original
+        tune_asc
+        return
+    fi
+    history=
+    if [ -s "$CACHE" ]; then
+        history=$(endpoints filter < "$CACHE") || die "Cannot filter endpoint cache"
+    fi
     # Keep the original for rollback, but only probe addresses in this config.
     asc_endpoint=$(printf '%s\n' "$original" | endpoints filter) || return 1
     begin_search "endpoints" "$ENDPOINT_SEARCH_TIMEOUT"
@@ -379,21 +411,48 @@ trial() {
         2) return 1;;
     esac
 
+    if [ "$manual" = force-ip ] && [ "$attempts" = 0 ]; then
+        log "No alternative IP in ENDPOINTS"
+        return 1
+    fi
     log "No working endpoint after $attempts attempts"
+    [ "$manual" != force-ip ] || return 1
     [ -n "$asc_endpoint" ] || return 1
     [ "$AUTO_TUNE_ASC" = yes ] || { log "ASC tuning disabled"; return 1; }
+    tune_asc
+}
+
+tune_asc() {
     begin_search "ASC parameters" "$ASC_SEARCH_TIMEOUT"
     i1=
+    profile_timeout=$ASC_PROFILE_TIMEOUT
+    if [ "$manual" = force-asc ] && [ "$profile_timeout" -gt "$POST_APPLY_TIMEOUT" ]; then
+        profile_timeout=$POST_APPLY_TIMEOUT
+    fi
     while [ "$(now)" -lt "$deadline" ]; do
         next=$(new_asc) || return 1
         ready && verify_config "$current" || return 1
         set -- $next
         i1=$1
-        log "Trying new ASC parameters: Jc=$2 Jmin=$3 Jmax=$4 I1=$i1 (up to ${ASC_PROFILE_TIMEOUT}s)"
+        [ "${next#* }" != "$baseline" ] || continue
+        log "Trying new ASC parameters: Jc=$2 Jmin=$3 Jmax=$4 I1=$i1 (up to ${profile_timeout}s)"
         profile=${next#* }
         restore_asc=$baseline
         current=$asc_endpoint
+        started=$(date +%s) || return 1
+        changed=yes
         apply "$current" "$profile" || return 1
+        if [ "$manual" = force-asc ]; then
+            attempts=$((attempts + 1))
+            reason="ASC search timed out"
+            if wait_for confirm "$deadline" "$(($(now) + profile_timeout))"; then
+                verify_config "$current" || return 1
+                save_result "Changed ASC on $current (I1=$i1)"
+                return
+            fi
+            log "$reason with I1=$i1"
+            continue
+        fi
         wait_for enabled || { log "Tunnel or peer unavailable after applying ASC"; return 1; }
         verify_config "$current" || return 1
         probe_deadline=$(($(now) + ASC_PROFILE_TIMEOUT))
@@ -408,16 +467,23 @@ trial() {
 }
 
 recover() {
-    flock -n 8 || { log "Waiting for another tunnel to finish recovery"; return 75; }
+    flock -n 8 || { log "Another recovery is in progress"; return 75; }
     ready || return 1
-    if healthy; then log "Tunnel recovered before search"; return 0; fi
+    if [ -z "$manual" ] && healthy; then log "Tunnel recovered before search"; return 0; fi
     snapshot=$(configured) && [ "$(wg show "$DEVICE" peers)" = "$PEER_PUBLIC_KEY" ] || {
         log "Recovery requires one matching peer with an endpoint"
         return 1
     }
+    changed=no
     baseline=${snapshot#*|}
     restore_asc=
     original=${snapshot%%|*}
+    if [ -n "$manual" ]; then
+        candidate=$(live endpoints)
+        case "$candidate" in *:*) ;; *) log "Cannot determine current endpoint"; return 1;; esac
+        [ "$manual" != force-ip ] || exclude=${candidate%:*}
+        log "$manual requested on $candidate"
+    fi
     if trial; then return 0; fi
     restore || die "Failed to restore $original"
     return 1
@@ -425,12 +491,19 @@ recover() {
 
 sleeper=
 original=
+exclude=
 trap '
     trap "" INT TERM HUP
     [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null
     restore || exit 1
+    [ -z "$manual" ] || exit 130
     exit 0
 ' INT TERM HUP
+
+if [ -n "$manual" ]; then
+    recover 8>"$BASE/recovery.lock"
+    exit $?
+fi
 
 log "Monitoring $TUNNEL_INTERFACE ($DEVICE), check interval ${HEALTH_CHECK_INTERVAL}s"
 failures=0

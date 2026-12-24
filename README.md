@@ -77,7 +77,7 @@ Set `TUNNEL_PING_TARGETS` to addresses reachable through this tunnel. For plain 
 
 Recovery starts after consecutive failed checks while the WAN is online. The monitor tries recently successful endpoints first, then searches for new ones. Each attempt briefly interrupts the tunnel.
 
-If the search fails and `AUTO_TUNE_ASC=yes`, the monitor varies only `Jc`, `Jmin`, `Jmax` and `I1` on compatible AmneziaWG tunnels. It randomly selects an I1 profile from `dns`, `dns-icloud`, `stun`, `sip-options`, `sip-invite`, `quic` and `quic-ozon`, skipping the previous profile.
+If the search fails and `AUTO_TUNE_ASC=yes`, the monitor varies only `Jc`, `Jmin`, `Jmax` and `I1` on compatible AmneziaWG tunnels. It randomly selects an I1 profile from `dns`, `dns-2`, `stun`, `sip-options`, `sip-invite`, `quic`, `quic-full-1` and `quic-full-2`, skipping the previous profile.
 
 The monitor verifies connectivity before saving changes. **By default, recovery saves the router's entire running configuration.** Set `SAVE_ROUTER_CONFIG=no` to save changes manually.
 
@@ -103,10 +103,14 @@ To stop monitoring a tunnel, rename its file to end in `.disabled` and restart t
 | Start | `awgpulse start` |
 | Check each monitor | `awgpulse status` or `awgpulse check` |
 | View logs | `awgpulse logs` |
+| Find a different endpoint IP and keep ASC | `awgpulse force-ip [file]` |
+| Try new ASC settings on the current endpoint | `awgpulse force-asc [file]` |
 | Restart | `awgpulse restart` |
 | Stop | `awgpulse stop` |
 
-The log shows recovery progress, ASC profiles and reasons for rollback.
+Both commands default to `warp.conf`. For another tunnel, use its config name, e.g. `awgpulse force-asc backup` for `backup.conf`. `force-ip` skips the current IP on all ports. `force-asc` requires a supported ASC configuration and works even with `AUTO_TUNE_ASC=no`.
+
+You can leave the monitor running. Both commands show progress in the terminal, briefly interrupt the tunnel and respect `SAVE_ROUTER_CONFIG`. If the search fails or you press Ctrl+C, awgpulse restores the previous settings.
 
 ### Update
 

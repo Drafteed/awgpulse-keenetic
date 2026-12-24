@@ -40,7 +40,7 @@ for package in packages:
             config = f"/opt/etc/{name}/conf.d/warp.conf"
             assert files.getmember("." + config).size
             assert files.extractfile(f"./opt/share/{name}/LICENSE").read() == (root / "LICENSE").read_bytes()
-            for asset in ("endpoints.awk", "generate.awk", "quic.txt", "quic-ozon.txt"):
+            for asset in ("endpoints.awk", "generate.awk", "quic.txt", "quic-full-1.txt", "quic-full-2.txt"):
                 assert files.getmember(f"./opt/share/{name}/{asset}").size
         control_data = archive.extractfile("./control.tar.gz").read()
         with tarfile.open(fileobj=io.BytesIO(control_data)) as control:

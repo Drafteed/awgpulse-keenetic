@@ -8,10 +8,10 @@ import subprocess
 data = Path(__file__).resolve().parents[1] / "files/opt/share/awgpulse"
 
 
-def addresses(endpoints, action, history=""):
+def addresses(endpoints, action, history="", exclude=""):
     return subprocess.check_output(
         ["awk", "-v", f"endpoints={endpoints}", "-v", "ports=443", "-v", "fallback=500",
-         "-v", f"action={action}", "-f", "endpoints.awk"], cwd=data, text=True, input=history
+         "-v", f"action={action}", "-v", f"exclude={exclude}", "-f", "endpoints.awk"], cwd=data, text=True, input=history
     ).splitlines()
 
 
@@ -33,12 +33,14 @@ assert addresses(overlap, "hosts") == []
 assert addresses(overlap, 5) == ["192.0.2.5"]
 assert addresses(overlap, "filter", "192.0.2.4:443\n192.0.2.4:51820\n") == ["192.0.2.4:51820"]
 print("Custom endpoints and cache filtering PASS")
+assert addresses("192.0.2.4/31", 1, exclude="192.0.2.4") == ["192.0.2.5"]
+assert addresses("192.0.2.4/32", 1, exclude="192.0.2.4") == []
 
-profiles = ("dns", "stun", "sip-options", "sip-invite", "quic", "quic-ozon", "dns-icloud")
+profiles = ("dns", "stun", "sip-options", "sip-invite", "quic", "quic-full-1", "quic-full-2", "dns-2")
 for kind in (*profiles, ""):
     values, packet, tail = subprocess.check_output(
         ["awk", "-v", f"profile={kind}", "-v", "headers=0 0 1 2 3 4 0 0",
-         "-f", "generate.awk", "quic.txt", "quic-ozon.txt"], cwd=data, text=True
+         "-f", "generate.awk", "quic.txt", "quic-full-1.txt", "quic-full-2.txt"], cwd=data, text=True
     ).strip().split('"')
     label, params = values.split(" ", 1)
     assert label in profiles and (not kind or label == kind)
@@ -47,7 +49,7 @@ for kind in (*profiles, ""):
     assert fixed == [0, 0, 1, 2, 3, 4, 0, 0] and not tail
     assert re.fullmatch(r"(<(b 0x([a-f0-9]{2})+|r[cd]? [0-9]+)>)+", packet)
     chunks = [bytes.fromhex(s) for s in re.findall(r"<b 0x([a-f0-9]+)>", packet)]
-    if label == "dns-icloud":
+    if label == "dns-2":
         reply = (bytes.fromhex("8580 0001 0001 0000 0000") + b"\x06icloud\x03com\x00"
                  + bytes.fromhex("0001 0001 c00c 0001 0001 0000105a 0004 4d583737"))
         assert packet == f"<r 2><b 0x{reply.hex()}>"
@@ -69,7 +71,10 @@ for kind in (*profiles, ""):
     if kind == "quic":
         assert packet in (data / "quic.txt").read_text().splitlines()
         assert chunks[0][1:5] == b"\0\0\0\1" and packet.endswith("<r 16>")
-    if kind == "quic-ozon":
+    if kind == "quic-full-1":
         assert len(packet) == 2506 and len(chunks[0]) == 1250
         assert sha256(chunks[0]).hexdigest() == "ece29c85a16192c914243a9e6598359ce07854659f0aeefef31e5e6a4afd5f95"
+    if kind == "quic-full-2":
+        assert len(packet) == 2506 and len(chunks[0]) == 1250
+        assert sha256(chunks[0]).hexdigest() == "219b6fdcf5fafd0cd1d98a455a9a7a1346e0182348e501327989bbb708f6e10c"
 print("Random junk and I1 profiles PASS")

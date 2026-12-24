@@ -66,7 +66,7 @@ case "$*" in
     "show nwg3 latest-handshakes")
         case "$MODE" in
             timeout) echo "warp= 0";;
-            stale) echo "warp= 1";;
+            stale|manual-asc-fail) echo "warp= 1";;
             alternate) case $(cat live) in *:854) echo "warp= 123";; *) echo "warp= 0";; esac;;
             *) echo "warp= 123";;
         esac;;
@@ -98,7 +98,8 @@ case "$MODE" in
         [ "$(cat live)" != "$NEW" ] || echo "$6" >> probes;;
 esac
 case "$MODE" in
-    healthy) exit 0;;
+    healthy|manual-ip|manual-asc|manual-asc-fail|manual-busy|manual-same|manual-plain) exit 0;;
+    manual-ip-fail) [ "$(cat live)" = "$OLD" ];;
     real) grep -q ':2408$' live && ! grep -Fxq "$OLD" live;;
     transient) [ "$(wc -l <ticks)" -gt 3 ];;
     rollback|retry|unsupported|wan-loss|hostname|timeout) exit 1;;
@@ -138,7 +139,7 @@ def check(mode, **timers):
             asc = "6 10 50 1 2 3 4 5"
         if mode == "custom-asc":
             asc = '3 15 37 31 52 128-200 300 400 500 11 22 "<r 12>"' + tail
-        if mode == "wg":
+        if mode in ("wg", "manual-plain"):
             asc = ""
         for file in ("asc", "oldasc"):
             (path / file).write_text(asc)
@@ -151,7 +152,7 @@ def check(mode, **timers):
             (run / "history").write_text(f"{original}\n203.0.113.12:443\n")
         if mode == "timeout":
             (run / "history").write_text(f"{other}\n8.39.204.151:2408\n")
-        if mode == "locked":
+        if mode in ("locked", "manual-busy"):
             lock = (run.parent / "recovery.lock").open("w")
             fcntl.flock(lock, fcntl.LOCK_EX)
 
@@ -174,10 +175,11 @@ if [ "$1" != 2 ]; then echo $(( $(cat clock) + $1 )) > clock; fi
 exec /bin/sleep 0.02''')
         mock("awk", '''
 case "$*" in
-    *quic-ozon.txt)
+    *quic-full-2.txt)
         case "$MODE" in
-            tune) set -- -v profile=quic-ozon "$@";;
+            tune) set -- -v profile=quic-full-1 "$@";;
             basic) set -- -v profile=sip-invite "$@";;
+            manual-asc) set -- -v profile=quic-full-2 "$@";;
         esac;;
 esac
 exec /usr/bin/awk "$@"''')
@@ -186,7 +188,7 @@ exec /usr/bin/awk "$@"''')
         if mode in ("timeout", "retune"):
             # Each mocked wg trial advances the clock by 30 seconds.
             monitor = monitor.replace("cut -d. -f1 /proc/uptime", 'echo $(( $(grep -c "^wg " actions) * 30 ))')
-        elif mode in ("recover", "slow", "slow-up", "post-fail", "tune-fail", "mismatch"):
+        elif mode in ("recover", "slow", "slow-up", "post-fail", "tune-fail", "mismatch", "manual-asc-fail"):
             monitor = monitor.replace("cut -d. -f1 /proc/uptime", "cat clock")
         (path / "monitor").write_text(monitor)
         tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported", "timeout", "tune-fail", "asc-mismatch", "custom-asc")
@@ -201,12 +203,61 @@ exec /usr/bin/awk "$@"''')
             targets = 'ENDPOINTS="203.0.113.11 203.0.113.12"\nPORTS=500\nFALLBACK_PORTS=443\n'
         if mode == "custom-asc":
             targets = 'ENDPOINTS="203.0.113.12:51820"\n'
+        if mode.startswith("manual-"):
+            targets = 'ENDPOINTS="188.114.97.14:500 188.114.97.14:2408'
+            targets += '"\n' if mode == "manual-same" else ' 8.6.112.3:2408"\n'
+            tune = mode == "manual-ip-fail"
         (path / "test.conf").write_text(
             targets + "TUNNEL_INTERFACE=Wireguard3\nWAN_INTERFACE=eth3\nPEER_PUBLIC_KEY=warp=\nHEALTH_CHECK_INTERVAL=2\n"
             f"AUTO_TUNE_ASC={'yes' if tune else 'no'}\nSAVE_ROUTER_CONFIG={'no' if mode=='no-save' else 'yes'}\n"
             + "".join(f"{key}={value}\n" for key, value in timers.items())
         )
         env = dict(os.environ, MODE=mode, OLD=original, NEW=other)
+        if mode.startswith("manual-"):
+            conf = path / "etc/awgpulse/conf.d"
+            conf.mkdir(parents=True)
+            change_asc = mode in ("manual-asc", "manual-asc-fail", "manual-plain")
+            args = ["force-asc", "backup"] if change_asc else ["force-ip"]
+            (path / "test.conf").rename(conf / ("backup.conf" if change_asc else "warp.conf"))
+            (run / "history").write_text(original + "\n")
+            with (run / "monitor.lock").open("w") as monitor_lock:
+                fcntl.flock(monitor_lock, fcntl.LOCK_EX)
+                result = subprocess.run(["sh", "monitor", *args], cwd=tmp, env=env, text=True,
+                                        capture_output=True, timeout=6)
+            actions = (path / "actions").read_text().splitlines()
+            success = mode in ("manual-ip", "manual-asc")
+            assert (result.returncode == 0) == success, (mode, actions, result.stderr)
+            assert ("save" in actions) == success
+            expected = other if mode == "manual-ip" else original
+            for file in ("config", "live"):
+                assert (path / file).read_text().strip() == expected
+            assert (run / "history").read_text().splitlines()[0] == expected
+            profile = (path / "asc").read_text().strip()
+            if mode == "manual-asc":
+                assert "I1=quic-full-2" in result.stderr and profile.endswith(tail)
+                assert profile.split('"')[1] == (path / "share/awgpulse/quic-full-2.txt").read_text().strip()
+            else:
+                assert profile == asc
+            if change_asc:
+                assert not any(s.startswith(("wg ", "set ")) for s in actions)
+            if mode in ("manual-ip", "manual-ip-fail"):
+                assert [s for s in actions if s.startswith("wg ")] == [f"wg {other}"]
+                assert "asc" not in actions
+            if mode in ("manual-busy", "manual-same", "manual-plain"):
+                assert not actions
+            if mode == "manual-same":
+                assert "No alternative IP" in result.stderr
+            if mode == "manual-asc-fail":
+                assert "No fresh handshake" in result.stderr
+                assert (path / "clock").read_text().strip() == "3"
+                assert actions.count("asc") == (4 if timers.get("ASC_PROFILE_TIMEOUT") == 1 else 3)
+            if mode.endswith("-fail"):
+                assert "Restored pre-search" in result.stderr
+            if mode == "manual-busy":
+                assert result.returncode == 75
+                lock.close()
+            print(mode, "PASS", flush=True)
+            return
         proc = subprocess.Popen(["sh", "monitor", "./test.conf"], cwd=tmp, env=env)
         idle = mode in ("healthy", "disabled", "wan-down", "transient", "locked")
         success = mode in ("real", "recover", "slow", "slow-up", "no-save", "cache", "alternate", "wg",
@@ -311,8 +362,8 @@ exec /usr/bin/awk "$@"''')
                 assert final == original and profile != asc
                 assert profile.endswith(tail if mode != "basic" else ' "" "" "" ""')
                 if mode == "tune":
-                    ozon = (path / "share/awgpulse/quic-ozon.txt").read_text().strip()
-                    assert profile.split('"')[1] == ozon and "I1=quic-ozon " in log
+                    packet = (path / "share/awgpulse/quic-full-1.txt").read_text().strip()
+                    assert profile.split('"')[1] == packet and "I1=quic-full-1 " in log
                 if mode == "basic":
                     assert "I1=sip-invite " in log and "<rd 10>" in profile
             else:
@@ -334,7 +385,8 @@ exec /usr/bin/awk "$@"''')
         print(mode, "PASS", flush=True)
 
 
-for case in ("fixed", "hosts", "custom-asc", "hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
+for case in ("manual-ip", "manual-asc", "manual-ip-fail", "manual-same", "manual-busy", "manual-plain",
+             "fixed", "hosts", "custom-asc", "hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
              "no-save", "cache", "wg", "alternate", "stale", "mismatch", "post-fail", "wan-loss",
              "reject", "asc-mismatch", "slow", "slow-up", "tune-fail",
              "rollback", "retry", "error", "stop", "unsupported", "basic", "tune", "retune", "stop-tune", "timeout"):
@@ -342,3 +394,5 @@ for case in ("fixed", "hosts", "custom-asc", "hostname", "real", "healthy", "dis
 check("timeout", ENDPOINT_SEARCH_TIMEOUT=30, ASC_SEARCH_TIMEOUT=30)
 check("timeout", ENDPOINT_SEARCH_TIMEOUT=30, ASC_SEARCH_TIMEOUT=90, ASC_PROFILE_TIMEOUT=60)
 check("post-fail", POST_APPLY_TIMEOUT=3)
+check("manual-asc-fail", ASC_SEARCH_TIMEOUT=3, POST_APPLY_TIMEOUT=2)
+check("manual-asc-fail", ASC_SEARCH_TIMEOUT=3, ASC_PROFILE_TIMEOUT=1)

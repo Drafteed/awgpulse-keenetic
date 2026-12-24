@@ -10,11 +10,13 @@ function ipv4(ip,    a,i,v) {
 
 function port(p) { return p ~ /^[1-9][0-9]*$/ && p+0 <= 65535 }
 
-function sample(count,    i,j,k,x,used,ips) {
+function sample(count,    i,j,k,x,skip,limit,used,ips) {
     srand()
+    skip = ipv4(exclude)
     for (i=1; i<=nets; i++) {
-        for (j=0; j<count && j<size[i]; j++) {
-            do x = int(rand()*size[i]); while (used[i,x])
+        limit = size[i] - (skip >= base[i] && skip < base[i]+size[i])
+        for (j=0; j<count && j<limit; j++) {
+            do x = int(rand()*size[i]); while (used[i,x] || base[i]+x == skip)
             used[i,x] = 1
             x += base[i]
             ips[++k] = sprintf("%d.%d.%d.%d", x/16777216, x/65536%256, x/256%256, x%256)

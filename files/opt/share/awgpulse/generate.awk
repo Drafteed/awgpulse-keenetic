@@ -9,8 +9,8 @@ function block(s) { return "<b 0x" bytes(s) ">" }
 
 function packet(type, host,    i,n,q,labels,ip) {
     if (type == "quic") return quic[pick(1, records)]
-    if (type == "quic-ozon") return ozon
-    if (type == "dns-icloud") return "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
+    if (type in initial) return initial[type]
+    if (type == "dns-2") return "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
     if (type == "stun") {
         n = pick(4,8) * 4
         return sprintf("<b 0x0001%04x2112a442><r 12><b 0x8022%04x><rc %d>", n+4, n, n)
@@ -40,11 +40,17 @@ function packet(type, host,    i,n,q,labels,ip) {
 }
 
 BEGIN { srand() }
-FILENAME ~ /quic-ozon[.]txt$/ { ozon = $0; next }
+FILENAME ~ /quic-full-[0-9]+[.]txt$/ {
+    name = FILENAME
+    sub(/^.*\//, "", name)
+    sub(/[.]txt$/, "", name)
+    initial[name] = $0
+    next
+}
 { quic[++records] = $0 }
 END {
-    if (!records || !ozon) exit 1
-    nprofiles = split("dns quic quic-ozon sip-options sip-invite stun dns-icloud", profiles)
+    if (!records || !initial["quic-full-1"] || !initial["quic-full-2"]) exit 1
+    nprofiles = split("dns quic quic-full-1 quic-full-2 sip-options sip-invite stun dns-2", profiles)
     split("www.apple.com www.google.com www.microsoft.com cdn.jsdelivr.net", hosts)
     if (!profile) {
         do profile = profiles[pick(1,nprofiles)]; while (profile == previous)
