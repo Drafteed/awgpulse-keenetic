@@ -307,7 +307,8 @@ try_endpoint() {
     [ "$(live latest-handshakes)" -ge "$started" ] 2>/dev/null || return 1
     [ "$(live endpoints)" = "$1" ] || return 1
     open="$open ${1##*:}"
-    healthy && [ "$(live endpoints)" = "$1" ]
+    healthy && [ "$(live endpoints)" = "$1" ] || return 1
+    commit_endpoint
 }
 
 search() {
@@ -375,11 +376,18 @@ save_result() {
 }
 
 commit_endpoint() {
-    ready && verify_config "$current" || return 1
+    ready && verify_config "$current" || return 2
     log "Applying $candidate"
-    apply "$candidate" || return 1
-    wait_for confirm || { log "$reason after applying $candidate (timeout ${POST_APPLY_TIMEOUT}s)"; return 1; }
-    verify_config "$candidate" || return 1
+    apply "$candidate" || return 2
+    current=$candidate
+    if ! wait_for confirm; then
+        log "$reason after applying $candidate (timeout ${POST_APPLY_TIMEOUT}s)"
+        verify_config "$current" && [ "$(live endpoints)" = "$current" ] || return 2
+        log "Skipping $candidate for this profile"
+        tried="$tried $candidate"
+        return 1
+    fi
+    verify_config "$current" || return 2
 
     history=$(printf '%s\n' "$candidate" $history | awk -v n="$ENDPOINT_CACHE_SIZE" '!seen[$0]++ && ++i<=n')
     printf '%s\n' "$history" > "$CACHE"
@@ -388,6 +396,7 @@ commit_endpoint() {
     else
         save_result "Recovered $candidate"
     fi
+    return 0
 }
 
 trial() {
@@ -407,7 +416,7 @@ trial() {
     begin_search "endpoints" "$ENDPOINT_SEARCH_TIMEOUT"
     search "$IPS_PER_SUBNET"
     case $? in
-        0) commit_endpoint; return;;
+        0) return 0;;
         2) return 1;;
     esac
 
@@ -458,7 +467,7 @@ tune_asc() {
         probe_deadline=$(($(now) + ASC_PROFILE_TIMEOUT))
         search 1 "$current"
         case $? in
-            0) commit_endpoint; return;;
+            0) return 0;;
             2) return 1;;
         esac
     done

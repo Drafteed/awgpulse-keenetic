@@ -85,8 +85,8 @@ if [ "$2" = eth3 ]; then
 fi
 [ "$2" = nwg3 ] || exit 1
 case "$MODE" in
-    recover|slow|slow-up|post-fail|tune-fail)
-        if [ "$(cat config)" = "$NEW" ]; then
+    recover|slow|slow-up|post-fail|post-next|post-tune|tune-fail)
+        if [ "$(cat config)" = "$NEW" ] && [ "$(cat live)" = "$NEW" ]; then
             echo "$6 $7" >> confirmations
             case "$MODE" in
                 slow) [ "$(cat clock)" -lt 8 ] || exit 0;;
@@ -104,6 +104,8 @@ case "$MODE" in
     transient) [ "$(wc -l <ticks)" -gt 3 ];;
     rollback|retry|unsupported|wan-loss|hostname|timeout) exit 1;;
     retune) [ "$(grep -cx asc actions)" -ge 2 ];;
+    post-next) [ "$(cat live)" = "$NEW" ] || [ "$(cat live)" = "203.0.113.12:51820" ];;
+    post-tune) [ "$(cat live)" = "$NEW" ] || ! cmp -s asc oldasc;;
     tune|basic|custom-asc) ! cmp -s asc oldasc;;
     fixed) [ "$(cat live)" = "203.0.113.12:51820" ];;
     hosts) [ "$(cat live)" = "203.0.113.12:443" ];;
@@ -188,10 +190,10 @@ exec /usr/bin/awk "$@"''')
         if mode in ("timeout", "retune"):
             # Each mocked wg trial advances the clock by 30 seconds.
             monitor = monitor.replace("cut -d. -f1 /proc/uptime", 'echo $(( $(grep -c "^wg " actions) * 30 ))')
-        elif mode in ("recover", "slow", "slow-up", "post-fail", "tune-fail", "mismatch", "manual-asc-fail"):
+        elif mode in ("recover", "slow", "slow-up", "post-fail", "post-next", "post-tune", "tune-fail", "mismatch", "manual-asc-fail"):
             monitor = monitor.replace("cut -d. -f1 /proc/uptime", "cat clock")
         (path / "monitor").write_text(monitor)
-        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported", "timeout", "tune-fail", "asc-mismatch", "custom-asc")
+        tune = mode in ("tune", "retune", "basic", "stop-tune", "unsupported", "timeout", "post-tune", "tune-fail", "asc-mismatch", "custom-asc")
         targets = 'ENDPOINTS="8.6.112.3 188.114.97.14"\nPORTS="2408 500 1701 4500"\n'
         if mode in ("real", "cache", "timeout"):
             targets = template
@@ -199,6 +201,10 @@ exec /usr/bin/awk "$@"''')
             targets = 'ENDPOINTS=8.6.112.3\nPORTS="2408 500 1701 4500"\nFALLBACK_PORTS=854\n'
         if mode == "fixed":
             targets = 'ENDPOINTS="203.0.113.11:8443 203.0.113.12:51820"\nPORTS=443\n'
+        if mode == "post-next":
+            targets = f'ENDPOINTS="{other} 203.0.113.12:51820"\n'
+        if mode == "post-fail":
+            targets = "ENDPOINTS=8.6.112.3/32\nPORTS=2408\n"
         if mode == "hosts":
             targets = 'ENDPOINTS="203.0.113.11 203.0.113.12"\nPORTS=500\nFALLBACK_PORTS=443\n'
         if mode == "custom-asc":
@@ -261,7 +267,7 @@ exec /usr/bin/awk "$@"''')
         proc = subprocess.Popen(["sh", "monitor", "./test.conf"], cwd=tmp, env=env)
         idle = mode in ("healthy", "disabled", "wan-down", "transient", "locked")
         success = mode in ("real", "recover", "slow", "slow-up", "no-save", "cache", "alternate", "wg",
-                           "tune", "retune", "basic", "fixed", "hosts", "custom-asc")
+                           "tune", "retune", "basic", "fixed", "hosts", "custom-asc", "post-next", "post-tune")
         try:
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
@@ -293,6 +299,17 @@ exec /usr/bin/awk "$@"''')
             assert "<b 0x" not in log
         if mode == "tune-fail":
             assert log.index("Trying new ASC parameters") < log.index(f"Applying {other}")
+            assert log.count("Trying new ASC parameters") == 2
+            assert log.count("Restoring ") == 1
+            assert log.index("ASC search timed out") < log.index("Restoring ")
+        if mode in ("post-next", "post-tune"):
+            assert log.index(f"No ping reply on nwg3 after applying {other}") < log.index("Recovered ")
+            assert "Restoring " not in log and "retry in" not in log
+            assert actions.count("save") == 1
+            assert other not in (run / "history").read_text().splitlines()
+        if mode == "post-tune":
+            assert log.index("No ping reply") < log.index("No working endpoint") < log.index("Trying new ASC")
+            assert [s for s in actions[:actions.index("asc")] if s.startswith("wg ")] == [f"wg {other}"]
         if mode in ("timeout", "retune"):
             profiles = [line.split("I1=")[1].split()[0] for line in log.splitlines() if "I1=" in line]
             assert all(a != b for a, b in zip(profiles, profiles[1:])), log
@@ -343,6 +360,9 @@ exec /usr/bin/awk "$@"''')
             probes = [s[3:] for s in actions if s.startswith("wg ")]
             if mode == "fixed":
                 assert probes == ["203.0.113.11:8443", "203.0.113.12:51820"]
+            elif mode == "post-next":
+                assert probes == [other, "203.0.113.12:51820"] and final == probes[-1]
+                assert profile == asc
             elif mode == "hosts":
                 assert probes == [f"203.0.113.{i}:{port}" for port in (500, 443) for i in (11, 12)]
             elif mode == "custom-asc":
@@ -388,11 +408,13 @@ exec /usr/bin/awk "$@"''')
 for case in ("manual-ip", "manual-asc", "manual-ip-fail", "manual-same", "manual-busy", "manual-plain",
              "fixed", "hosts", "custom-asc", "hostname", "real", "healthy", "disabled", "transient", "wan-down", "locked", "multiple", "recover",
              "no-save", "cache", "wg", "alternate", "stale", "mismatch", "post-fail", "wan-loss",
-             "reject", "asc-mismatch", "slow", "slow-up", "tune-fail",
+             "reject", "asc-mismatch", "slow", "slow-up", "post-next",
              "rollback", "retry", "error", "stop", "unsupported", "basic", "tune", "retune", "stop-tune", "timeout"):
     check(case)
 check("timeout", ENDPOINT_SEARCH_TIMEOUT=30, ASC_SEARCH_TIMEOUT=30)
 check("timeout", ENDPOINT_SEARCH_TIMEOUT=30, ASC_SEARCH_TIMEOUT=90, ASC_PROFILE_TIMEOUT=60)
 check("post-fail", POST_APPLY_TIMEOUT=3)
+check("post-tune", ENDPOINT_SEARCH_TIMEOUT=10)
+check("tune-fail", ASC_SEARCH_TIMEOUT=20)
 check("manual-asc-fail", ASC_SEARCH_TIMEOUT=3, POST_APPLY_TIMEOUT=2)
 check("manual-asc-fail", ASC_SEARCH_TIMEOUT=3, ASC_PROFILE_TIMEOUT=1)

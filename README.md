@@ -79,7 +79,7 @@ Recovery starts after consecutive failed checks while the WAN is online. The mon
 
 If the search fails and `AUTO_TUNE_ASC=yes`, the monitor varies only `Jc`, `Jmin`, `Jmax` and `I1` on compatible AmneziaWG tunnels. It randomly selects an I1 profile from `dns`, `dns-2`, `stun`, `sip-options`, `sip-invite`, `quic`, `quic-full-1` and `quic-full-2`, skipping the previous profile.
 
-The monitor verifies connectivity before saving changes. **By default, recovery saves the router's entire running configuration.** Set `SAVE_ROUTER_CONFIG=no` to save changes manually.
+If an endpoint stops responding after Keenetic applies it, the monitor continues the search with the time remaining. Only a verified endpoint is cached and saved. **By default, recovery saves the router's entire running configuration.** Set `SAVE_ROUTER_CONFIG=no` to save changes manually.
 
 If recovery fails or is interrupted, the monitor restores the previous settings. After a failure it retries in 1, 2, 4, 8 and then 15 minutes.
 
