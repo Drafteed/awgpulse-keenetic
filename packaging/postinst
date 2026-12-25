@@ -4,6 +4,7 @@ case "${IPKG_INSTROOT:-}" in ""|/) ;; *) exit 0;; esac
 PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 
 conf=/opt/etc/awgpulse/conf.d/warp.conf
+autostart=${PKG_UPGRADE:-0}
 
 # Only fill an unset WAN; never overwrite a configured interface.
 if grep -Fxq "WAN_INTERFACE=''" "$conf" 2>/dev/null; then
@@ -23,6 +24,38 @@ if grep -Fxq "WAN_INTERFACE=''" "$conf" 2>/dev/null; then
             fi
             ;;
     esac
+fi
+
+# Match only a dedicated tunnel with a configured endpoint.
+if grep -Fxq "TUNNEL_INTERFACE=''" "$conf" 2>/dev/null; then
+    peer=$(sed -n "s/^PEER_PUBLIC_KEY='\(.*\)'$/\1/p" "$conf")
+    tunnel=$(LD_LIBRARY_PATH= /bin/ndmc -c "show running-config" 2>/dev/null | awk -v peer="$peer" '
+        $1=="interface" { iface=($2 ~ /^Wireguard[0-9]+$/ ? $2 : "") }
+        iface && $1=="wireguard" && $2=="peer" { peers[iface]++; key[iface]=$3 }
+        iface && $1=="endpoint" { ep[iface]=$2 }
+        END {
+            for (i in peers) {
+                if (peers[i]!=1 || key[i]!=peer || ep[i]=="") continue
+                if (found) exit
+                found=i
+            }
+            if (peer!="" && found) print found
+        }')
+    if [ -z "$tunnel" ]; then
+        echo "Could not identify a unique tunnel. Set TUNNEL_INTERFACE manually."
+    elif sed -i "s/^TUNNEL_INTERFACE=''$/TUNNEL_INTERFACE=$tunnel/" "$conf"; then
+        echo "Detected tunnel: $tunnel"
+        if grep -Eq "^WAN_INTERFACE=['\"]?[a-zA-Z0-9._-]+" "$conf"; then
+            autostart=1
+        else
+            echo "Set WAN_INTERFACE manually."
+        fi
+    fi
+fi
+
+if [ "$autostart" = 1 ]; then
+    /opt/etc/init.d/S99awgpulse start && exit 0
+    echo "Automatic start failed. Check awgpulse logs." >&2
 fi
 
 echo "Configure with awgpulse config, then run awgpulse start."

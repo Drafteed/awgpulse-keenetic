@@ -1,4 +1,4 @@
-"""CLI shortcuts, configuration preflight, and postinstall WAN detection."""
+"""CLI shortcuts, configuration preflight, and postinstall interface detection."""
 from pathlib import Path
 import os
 import subprocess
@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
     env.pop("IPKG_INSTROOT", None)
     env.pop("IPKG_NO_SCRIPT", None)
+    env.pop("PKG_UPGRADE", None)
 
     def mock(name, body):
         file = bin_dir / name
@@ -89,7 +90,8 @@ EOF
     mock("wg", "exit 0")
     mock("ping", "exit 0")
     mock("ndmc", f'case "$2" in "show interface Wireguard3") echo "id: Wireguard3"; echo "public-key: {peer}";; *) exit 1;; esac')
-    valid_config = template.replace("WAN_INTERFACE=''", "WAN_INTERFACE=eth3").replace("Wireguard0", "Wireguard3")
+    valid_config = template.replace("WAN_INTERFACE=''", "WAN_INTERFACE=eth3").replace(
+        "TUNNEL_INTERFACE=''", "TUNNEL_INTERFACE=Wireguard3")
 
     def validate(conf_text, expected):
         config.write_text(conf_text)
@@ -135,3 +137,45 @@ esac''')
     detect("default dev eth3", "eth3", "WAN_INTERFACE=eth2.4", existing="WAN_INTERFACE=eth2.4")
     detect("", "", "WAN_INTERFACE=''")
     print("WAN detection and existing config preserved PASS", flush=True)
+
+    def detect_tunnel(running, expected, existing="''", wan="eth3", *, start=False, failed=False):
+        config.write_text(template.replace("WAN_INTERFACE=''", f"WAN_INTERFACE={wan}").replace(
+            "TUNNEL_INTERFACE=''", f"TUNNEL_INTERFACE={existing}"))
+        mock("ndmc", f'''[ "$2" = "show running-config" ] || exit 1
+cat <<'EOF'
+{running}
+EOF
+''')
+        result = subprocess.run(["sh", str(postinst)], env=env, text=True, capture_output=True, check=True)
+        output = result.stdout
+        assert f"TUNNEL_INTERFACE={expected}" in config.read_text().splitlines()
+        assert ("Set TUNNEL_INTERFACE manually" in output) == (expected == "''")
+        assert output.splitlines().count("start") == int(start), output
+        assert ("Automatic start failed" in result.stderr) == failed, result.stderr
+        assert ("then run awgpulse start" in output) == (not start or failed), output
+
+    warp = f"interface Wireguard3\n  wireguard peer {peer}\n    endpoint warp.example:2408\n"
+    other = warp.replace("Wireguard3", "Wireguard0").replace(peer, "other=")
+    mock("ip", 'echo "default dev eth3"')
+    detect_tunnel(warp, "Wireguard3", wan="''", start=True)
+    mock("ip", "exit 1")
+    detect_tunnel(warp, "Wireguard3", wan="''")
+    detect_tunnel(other + warp, "Wireguard3", start=True)
+    detect_tunnel(warp + warp.replace("Wireguard3", "Wireguard12"), "''")
+    detect_tunnel(other, "''")
+    detect_tunnel(warp + "  wireguard peer extra=", "''")
+    detect_tunnel(warp.split("    endpoint")[0] + other, "''")
+    detect_tunnel(warp, "Wireguard0", existing="Wireguard0")
+    init.write_text('#!/bin/sh\necho "$1"\nexit 1\n')
+    detect_tunnel(warp, "Wireguard3", start=True, failed=True)
+    print("Tunnel detection, automatic startup and existing config preserved PASS", flush=True)
+
+    config.write_text(valid_config)
+    for code in (0, 1):
+        init.write_text(f'#!/bin/sh\necho "$1"\nexit {code}\n')
+        result = subprocess.run(["sh", str(postinst), "configure"], env=dict(env, PKG_UPGRADE="1"),
+                                capture_output=True, text=True, check=True)
+        assert result.stdout.splitlines().count("start") == 1, result.stdout
+        assert ("Automatic start failed" in result.stderr) == bool(code), result.stderr
+        assert config.read_text() == valid_config
+    print("Upgrade startup and nonfatal failure PASS", flush=True)

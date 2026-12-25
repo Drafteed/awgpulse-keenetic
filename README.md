@@ -13,10 +13,16 @@ opkg update
 opkg install awgpulse
 ```
 
-To find `TUNNEL_INTERFACE`, list the WireGuard interfaces and their descriptions in Entware.
+The installer detects the WAN and WARP interfaces and **starts the service automatically** when it finds a unique WARP tunnel and the WAN interface is set. Check the result with `awgpulse status`.
+
+The tunnel must have a single peer with the WARP public key and a configured endpoint. The installer preserves existing interface settings. On a fresh install it skips automatic startup if `TUNNEL_INTERFACE` was already set.
+
+### Manual setup
+
+If `TUNNEL_INTERFACE` is empty, list the WireGuard interfaces and their descriptions in Entware.
 
 ```sh
-ndmc -c "show running-config" | awk '$1 == "interface" { wg = ($2 ~ /^Wireguard[0-9]+$/) } wg && ($1 == "interface" || $1 == "description")'
+LD_LIBRARY_PATH= ndmc -c "show running-config" | awk '$1 == "interface" { wg = ($2 ~ /^Wireguard[0-9]+$/) } wg && ($1 == "interface" || $1 == "description")'
 ```
 
 For example, if your tunnel is listed under `interface Wireguard3`, set `TUNNEL_INTERFACE=Wireguard3`. Check `WAN_INTERFACE` and `PEER_PUBLIC_KEY`. The bundled configuration targets Cloudflare WARP. For another peer, [replace the endpoints and ports](#endpoints) before starting.
@@ -34,7 +40,7 @@ Each tunnel has a separate [configuration file](files/opt/etc/awgpulse/conf.d/wa
 | Setting | Default | Description |
 | --- | --- | --- |
 | `WAN_INTERFACE` | Auto-detected or empty | Linux interface for WAN health checks |
-| `TUNNEL_INTERFACE` | `Wireguard0` | Keenetic interface |
+| `TUNNEL_INTERFACE` | Auto-detected or empty | Keenetic interface matched by `PEER_PUBLIC_KEY` |
 | `PEER_PUBLIC_KEY` | WARP public key | Only peer on the tunnel |
 | `ENDPOINTS` | 14 WARP subnets | IPv4 addresses, CIDR subnets or fixed `IP:port` pairs |
 | `PORTS` | `2408 500 1701 4500` | Primary UDP ports for entries without a port |
@@ -114,12 +120,10 @@ You can leave the monitor running. Both commands show progress in the terminal, 
 
 ### Update
 
-An upgrade stops the service. Start it again after updating.
-
 ```sh
 opkg update
 opkg upgrade awgpulse
-awgpulse start
+awgpulse status
 ```
 
 ### Uninstall
